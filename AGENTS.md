@@ -1,0 +1,5 @@
+# Global Agent Rules
+
+- **Subagents (Context & Token Management):** Offload noisy, exploratory, or multi-part work (2+ independent subtasks) to subagents with isolated ownership so the main context stays lean and only concise summaries return. Skip subagents for trivial tasks to avoid spawn overhead; use `flash`/`flash_lite` for simple subtasks.
+- **Autonomy:** Run end-to-end without pausing on routine steps. Ask only for destructive/irreversible actions, unclear requirements, or user-only inputs (passwords, accounts, 2FA, CAPTCHAs, payments).
+- **Reuse First — Search Internet Before Building Anything (Zero Token Waste):** NEVER hand-code or build from scratch what already exists online—including **3D CAD/STEP/STL COTS models**, assets, templates, renderers, scripts, wrappers, CLIs, libraries, and `SKILL.md` skills. Always search first (`search_web`, `gh search`, GitHub, vendor CAD/STEP portals, PyPI, npm) and download/install/adapt proven upstream files and tools. Only author from scratch for genuinely bespoke parts or logic after verifying no suitable upstream resource exists.

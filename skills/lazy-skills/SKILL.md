@@ -9,7 +9,7 @@ description: >-
 
 # Lazy Skills
 
-Read `/home/dm/.gemini/config/skills-lazy/<group>/<skill>/SKILL.md` before proceeding.
+Read `/home/dm/arcbomi-skills/skills-lazy/<group>/<skill>/SKILL.md` before proceeding.
 
 ## user/
 - GCP: `gcloud` (safety), `mastering-gcloud-commands` (Cloud Run/IAM/VPC/SQL/Storage/CI)
