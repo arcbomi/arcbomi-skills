@@ -1,10 +1,12 @@
 ---
 name: lazy-skills
 description: >-
-  Lazy-loaded skill catalog (43 skills). Read on demand for: Cloudflare (cf,
+  Lazy-loaded skill catalog (56 skills). Read on demand for: Cloudflare (cf,
   wrangler, workers, Pages, R2, D1, KV, DO, Turnstile, web-perf), Oracle OCI,
   gcloud, GSC/SEO, GitHub (gh), UI/UX (impeccable), KeePassXC, Linux
-  computer-use, AITU labs, eGov.kz, zakup.kz, skill optimization.
+  computer-use, AITU labs, eGov.kz, zakup.kz, CAD/EDA/3D (FreeCAD, build123d,
+  PartCAD, Blender, KiCad, LibreCAD, WireViz, Typst, WeasyPrint), Simulation/FEA
+  (MuJoCo, CalculiX, Gmsh, PyVista), skill optimization.
 ---
 
 # Lazy Skills
@@ -12,6 +14,8 @@ description: >-
 Read `/home/dm/arcbomi-skills/skills-lazy/<group>/<skill>/SKILL.md` before proceeding.
 
 ## user/
+- CAD/EDA/Docs: `freecad` (`freecadcmd`/Python 3D CAD), `build123d` (`cad-python`/OpenCASCADE 8.0 Pythonic CAD + `ezdxf`), `partcad` (`pc`/`partcad` COTS 3D STEP/STL package manager), `blender` (`blender --background` 5.2.6 LTS headless PBR Cycles CUDA/EEVEE rendering), `kicad` (`kicad-cli`/ERC/DRC/Gerber/DFM), `librecad` (`dxf2pdf`/`dxf2png`/`dxf2svg`/`ezdxf`), `wireviz` (`wireviz` + rootless `dot` vector wire harness & BOM), `typst` (`typst` 0.15.1 fast native-SVG A3/A4 engineering PDFs + `json()`/`csv()`), `weasyprint` (`weasyprint` 70.0 HTML/CSS+SVG → 100% vector PDF)
+- Simulation/FEA: `mujoco` (`mujoco-simulate`/`mujoco-compile`/`mujoco-python`/MJCF/physics), `calculix` (`ccx` 2.23 structural/thermal FEA), `gmsh` (`gmsh` 4.15.2 3D meshing), `pyvista` (`cad-python` headless EGL VTK 3D FEA stress/mesh rendering)
 - GCP: `gcloud` (safety), `mastering-gcloud-commands` (Cloud Run/IAM/VPC/SQL/Storage/CI)
 - GitHub: `gh-cli` (issues/PRs/Actions), `gh-address-comments` (PR comments), `gh-fix-ci` (CI failures), `github-ops` (API/automation)
 - GSC/SEO: `gsc-cli` (CLI), `gsc-analyzer` (exports analysis)

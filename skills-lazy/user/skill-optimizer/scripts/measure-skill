@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Measure skill frontmatter and full-file size."""
+
+import argparse
+from pathlib import Path
+import re
+
+
+FRONTMATTER = re.compile(r"\A---[^\S\n]*\n.*?^---[^\S\n]*(?:\n|\Z)", re.M | re.S)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", type=Path, nargs="*", help="Skill files to measure.")
+    parser.add_argument("--encoding", help="tiktoken encoding for counted tokens.")
+    args = parser.parse_args()
+
+    paths = args.paths
+    if not paths:
+        config = Path.home() / ".gemini" / "config"
+        paths = sorted(
+            path
+            for root in ("skills", "skills-lazy")
+            for path in (config / root).rglob("SKILL.md")
+        )
+    if not paths:
+        parser.error("no SKILL.md files found")
+
+    if args.encoding:
+        try:
+            import tiktoken
+        except ImportError:
+            parser.error("--encoding requires tiktoken")
+        try:
+            encoding = tiktoken.get_encoding(args.encoding)
+        except ValueError as error:
+            parser.error(str(error))
+
+        def size(content):
+            return f"{len(content)} chars / {len(encoding.encode_ordinary(content))} tokens"
+    else:
+        def size(content):
+            return f"{len(content)} chars / ~{(len(content) + 3) // 4} tokens"
+
+    for path in paths:
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            parser.exit(1, f"{error}\n")
+        match = FRONTMATTER.match(content)
+        frontmatter = match.group() if match else ""
+        print(f"{path}\tfull {size(content)}\tfrontmatter {size(frontmatter)}")
+
+
+if __name__ == "__main__":
+    main()

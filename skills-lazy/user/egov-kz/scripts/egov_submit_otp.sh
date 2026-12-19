@@ -11,14 +11,25 @@ fi
 CODE="$1"
 SESSION="${2:-egov}"
 
-playwright-cli -s="$SESSION" eval "async () => {
+[[ "$CODE" =~ ^[0-9]{6}$ ]] || exit 1
+
+focus_result="$(playwright-cli -s="$SESSION" eval "async () => {
+  if (location.origin !== 'https://egov.kz' || !location.pathname.endsWith('/identity/code_input')) {
+    return 'WRONG_PAGE';
+  }
   for (let i = 0; i < 20; i++) {
-    const inp = document.querySelector('input');
-    if (inp) { inp.focus(); return 'FOCUSED'; }
+    const inp = [...document.querySelectorAll('input')].find(input =>
+      !input.disabled && !input.readOnly && input.getClientRects().length
+    );
+    if (inp) {
+      inp.focus();
+      if (document.activeElement === inp) return 'EGOV_OTP_FOCUSED';
+    }
     await new Promise(r => setTimeout(r, 200));
   }
   return 'NO_INPUT';
-}" >/dev/null
+}")"
+[[ $'\n'"$focus_result"$'\n' == *$'\n"EGOV_OTP_FOCUSED"\n'* ]] || exit 1
 
 playwright-cli -s="$SESSION" type "$CODE" >/dev/null
 sleep 3
