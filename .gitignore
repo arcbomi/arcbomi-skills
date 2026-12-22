@@ -4,3 +4,16 @@ __pycache__/
 *.pyo
 *~
 *.swp
+
+# Sensitive / runtime artifacts
+.playwright-cli/
+*.log
+*.kdbx
+*.keyx
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+

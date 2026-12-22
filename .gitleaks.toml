@@ -1,0 +1,9 @@
+title = "arcbomi-skills gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Upstream Cloudflare docs placeholder API key example"
+paths = ['''^skills-lazy/cloudflare/workers-best-practices/references/configuration\.md$''']
+regexes = ['''sk-live-abc123\.\.\.''']
