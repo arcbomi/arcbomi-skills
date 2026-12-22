@@ -120,8 +120,10 @@ def browser_code(session, code, failure):
 
 
 def login(args):
+    if args.p12 is None:
+        raise SystemExit("Missing --p12 certificate path. Pass --p12 PATH.")
     if not args.p12.is_file():
-        raise SystemExit("Certificate is unreadable. Set its path with --p12.")
+        raise SystemExit(f"Certificate is unreadable: {args.p12}. Set a valid path with --p12.")
     database = Path.home() / "Documents/Passwords.kdbx"
     if not database.is_file():
         raise SystemExit("KeePassXC database is unreadable.")
