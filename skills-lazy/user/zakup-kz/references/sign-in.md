@@ -3,7 +3,7 @@ Zakup sign-in and ЭЦП SSO on Linux
 Reuse the authenticated 'playwright-cli -s=egov' session when its supplier identity matches. Goszakup uses 'zakup.gov.kz' and 'v3bl.goszakup.gov.kz'. Samruk-Kazyna uses 'zakup.sk.kz'. EurasianTech uses 'eurasiantech-tender.kz'.
 
 CLI sign-in:
-1. Run 'zakup login' when the session needs sign-in. Query KeePassXC at runtime to discover the matching certificate entry, portal entry, certificate '.p12' path, and account type, then pass '--p12', '--certificate-entry', '--portal-entry', and '--account-type' ('ENTREPRENEUR' or 'INDIVIDUAL') as needed (see 'zakup login --help').
+1. Run 'zakup login' (or the wrapper 'scripts/relogin.sh', which reads '$ZAKUP_P12' or '--p12' and delegates to 'zakup login') when the session needs sign-in. Query KeePassXC at runtime to discover the matching certificate entry, portal entry, certificate '.p12' path, and account type, then pass '--p12', '--certificate-entry', '--portal-entry', and '--account-type' ('ENTREPRENEUR' or 'INDIVIDUAL') as needed (see 'zakup login --help').
 2. The command uses the active tab for SSO and verifies arrival at '/home'. To verify bid access, run 'zakup status <announcement_id> <application_id>'.
 3. The CLI passes the portal password and signed XML to Playwright through an anonymous Linux memory file and gives the signer its password through a short-lived environment variable. Use the manual steps below only for recovery.
 

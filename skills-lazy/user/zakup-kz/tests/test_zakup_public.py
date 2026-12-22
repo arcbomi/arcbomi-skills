@@ -1,5 +1,6 @@
 """Unit tests for zakup_public.py and zakup CLI helpers."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import io
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 from zipfile import ZipFile
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -258,6 +260,222 @@ class WorkspaceAndLegacyPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             zakup_cli.document_bytes({"name": "a.docx", "url": "https://procurement.gov.kz/files/download_file/1/2"})
         self.assertIn("procurement.gov.kz", str(ctx.exception))
+
+    def test_document_bytes_rejects_legacy_portal_pages(self):
+        for bad_url in (
+            "https://v3bl.goszakup.gov.kz/ru/announce/index/123",
+            "https://goszakup.gov.kz/ru/search/lots",
+            "https://old.goszakup.gov.kz/ru/announce/index/123",
+        ):
+            with self.assertRaises(ValueError):
+                zakup_cli.document_bytes({"name": "a.html", "url": bad_url})
+
+
+class PruneSelectingTests(unittest.TestCase):
+    NOW = datetime(2026, 4, 20, 12, 0, 0, tzinfo=zp.ALMATY)
+
+    def test_prune_moves_expired_lot_and_writes_giveup_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104450-1_site"
+            sel.mkdir(parents=True)
+            (sel / "notes.md").write_text("Lot 89635242-ЗЦП1\n", encoding="utf-8")
+            (ws / "selecting" / ".gitkeep").write_text("", encoding="utf-8")
+
+            expired_lot = make_lot(
+                lot_number="89635242-ЗЦП1",
+                announcement_number="18104450-1",
+                status_id=9,
+            )
+            expired_lot["offer_end_date"] = "2026-04-19T18:00:00+05:00"
+            expired_lot["status_name"] = "Закупка не состоялась"
+
+            report = zp.prune_selecting(
+                ws, now=self.NOW, fetcher=lambda _path: {"results": [expired_lot]}
+            )
+            self.assertEqual(len(report["moved"]), 1)
+            self.assertEqual(report["kept"], [])
+            self.assertEqual(report["errors"], [])
+            self.assertFalse(sel.exists())
+            moved_dir = ws / "giveup" / "18104450-1_site"
+            self.assertTrue(moved_dir.is_dir())
+            self.assertTrue((ws / "selecting" / ".gitkeep").is_file())
+            note = ws / "giveup" / "18104450-1.md"
+            self.assertTrue(note.is_file())
+            note_text = note.read_text(encoding="utf-8")
+            self.assertIn("auto-moved from `selecting/` to `giveup/` on 2026-04-20", note_text)
+            self.assertIn("expired: bid deadline passed", note_text)
+            self.assertIn("89635242-ЗЦП1", note_text)
+            self.assertIn("18104450-1_site/", note_text)
+
+    def test_prune_moves_invalid_status_lot_and_appends_history_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104451-1_closed"
+            sel.mkdir(parents=True)
+            (sel / "history.jsonl").write_text(
+                json.dumps({"at": "2026-04-18T10:00:00+05:00", "from": "new", "to": "selecting"}) + "\n",
+                encoding="utf-8",
+            )
+
+            closed_lot = make_lot(
+                lot_number="89635243-ЗЦП1",
+                announcement_number="18104451-1",
+                status_id=14,
+            )
+            closed_lot["status_name"] = "Отменен"
+            closed_lot["offer_end_date"] = "2026-04-25T18:00:00+05:00"
+
+            report = zp.prune_selecting(
+                ws, now=self.NOW, fetcher=lambda _path: {"results": [closed_lot]}
+            )
+            self.assertEqual(len(report["moved"]), 1)
+            self.assertIn("invalid: status is Отменен", report["moved"][0]["reason"])
+            dest = ws / "giveup" / "18104451-1_closed"
+            self.assertTrue(dest.is_dir())
+            self.assertFalse((ws / "giveup" / "18104451-1.md").exists())
+            lines = (dest / "history.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            entry = json.loads(lines[1])
+            self.assertEqual(entry["from"], "selecting")
+            self.assertEqual(entry["to"], "giveup")
+            self.assertIn("Отменен", entry["evidence"])
+
+    def test_prune_moves_not_found_lot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104452-1_missing"
+            sel.mkdir(parents=True)
+
+            report = zp.prune_selecting(
+                ws, now=self.NOW, fetcher=lambda _path: {"results": []}
+            )
+            self.assertEqual(len(report["moved"]), 1)
+            self.assertEqual(report["moved"][0]["reason"], "invalid: not found on zakup.gov.kz")
+            self.assertTrue((ws / "giveup" / "18104452-1_missing").is_dir())
+            note = ws / "giveup" / "18104452-1.md"
+            self.assertTrue(note.is_file())
+            self.assertIn("not found on zakup.gov.kz", note.read_text(encoding="utf-8"))
+
+    def test_prune_keeps_active_unexpired_lot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104453-1_open"
+            sel.mkdir(parents=True)
+
+            open_lot = make_lot(
+                lot_number="89635244-ЗЦП1",
+                announcement_number="18104453-1",
+                status_id=9,
+            )
+            open_lot["offer_end_date"] = "2026-04-25T18:00:00+05:00"
+
+            report = zp.prune_selecting(
+                ws, now=self.NOW, fetcher=lambda _path: {"results": [open_lot]}
+            )
+            self.assertEqual(report["moved"], [])
+            self.assertEqual(len(report["kept"]), 1)
+            self.assertEqual(report["kept"][0]["announcement"], "18104453-1")
+            self.assertTrue(sel.is_dir())
+            self.assertFalse((ws / "giveup").exists())
+
+    def test_prune_does_not_move_on_network_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104454-1_flaky"
+            sel.mkdir(parents=True)
+
+            def failing_fetcher(_path):
+                raise URLError("temporary network outage")
+
+            report = zp.prune_selecting(ws, now=self.NOW, fetcher=failing_fetcher)
+            self.assertEqual(report["moved"], [])
+            self.assertEqual(report["kept"], [])
+            self.assertEqual(len(report["errors"]), 1)
+            self.assertIn("temporary network outage", report["errors"][0]["reason"])
+            self.assertTrue(sel.is_dir())
+
+    def test_prune_respects_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            sel = ws / "selecting" / "18104455-1_expired"
+            sel.mkdir(parents=True)
+
+            expired_lot = make_lot(
+                lot_number="89635245-ЗЦП1",
+                announcement_number="18104455-1",
+                status_id=9,
+            )
+            expired_lot["offer_end_date"] = "2026-04-10T18:00:00+05:00"
+
+            report = zp.prune_selecting(
+                ws, now=self.NOW, dry_run=True, fetcher=lambda _path: {"results": [expired_lot]}
+            )
+            self.assertTrue(report["dry_run"])
+            self.assertEqual(len(report["moved"]), 1)
+            self.assertTrue(sel.is_dir())
+            self.assertFalse((ws / "giveup").exists())
+
+    def test_tracked_lots_skips_giveup_subdirectories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "giveup" / "18104460-1_89635250-ЗЦП1_archived").mkdir(parents=True)
+            (ws / "giveup" / "18104461-2_other").mkdir(parents=True)
+
+            lots, anns = zp.tracked_lots(ws, include_selecting=False)
+            self.assertIn("89635250-ЗЦП1", lots)
+            self.assertIn("18104460-1", anns)
+            self.assertIn("18104461-2", anns)
+
+    def test_cli_find_auto_prunes_unless_no_prune(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "selecting").mkdir()
+            fake_report = {
+                "moved": [{
+                    "announcement": "18104450-1",
+                    "lot": "89635242-ЗЦП1",
+                    "dir": str(ws / "selecting" / "18104450-1_site"),
+                    "dest": str(ws / "giveup" / "18104450-1_site"),
+                    "reason": "expired: bid deadline passed (2026-04-19T18:00:00+05:00)",
+                    "status": "Закупка не состоялась",
+                    "deadline_almaty": "2026-04-19T18:00:00+05:00",
+                }],
+                "kept": [],
+                "errors": [],
+                "dry_run": False,
+            }
+
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with patch.object(sys, "argv", ["zakup", "find", "--workspace", str(ws), "сайт"]), \
+                 patch.object(zakup_cli, "prune_selecting", return_value=fake_report) as mock_prune, \
+                 patch.object(zakup_cli, "find_lots") as mock_find, \
+                 redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                zakup_cli.main()
+            mock_prune.assert_called_once_with(ws)
+            mock_find.assert_called_once()
+            self.assertEqual(stdout_buf.getvalue(), "")
+            self.assertIn("Auto-moved selecting/18104450-1_site -> giveup/18104450-1_site", stderr_buf.getvalue())
+
+            with patch.object(sys, "argv", ["zakup", "find", "--workspace", str(ws), "--no-prune", "сайт"]), \
+                 patch.object(zakup_cli, "prune_selecting") as mock_prune_skip, \
+                 patch.object(zakup_cli, "find_lots") as mock_find_skip:
+                zakup_cli.main()
+            mock_prune_skip.assert_not_called()
+            mock_find_skip.assert_called_once()
+
+    def test_cli_prune_subcommand_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "selecting").mkdir()
+            fake_report = {"moved": [], "kept": [], "errors": [], "dry_run": True}
+            stdout_buf = io.StringIO()
+            with patch.object(sys, "argv", ["zakup", "prune", "--workspace", str(ws), "--dry-run", "--json"]), \
+                 patch.object(zakup_cli, "prune_selecting", return_value=fake_report) as mock_prune, \
+                 redirect_stdout(stdout_buf):
+                zakup_cli.main()
+            mock_prune.assert_called_once_with(ws, dry_run=True)
+            self.assertEqual(json.loads(stdout_buf.getvalue()), fake_report)
 
 
 if __name__ == "__main__":

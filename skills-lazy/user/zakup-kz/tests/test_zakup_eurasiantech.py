@@ -253,7 +253,7 @@ class ZakupCliSubprocessTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("expected 'gov' or 'eurasiantech'", proc.stderr)
+        self.assertIn("expected 'gov', 'samruk', or 'eurasiantech'", proc.stderr)
 
     def test_cli_rejects_tab_on_gov_and_unsupported_brief_flags_on_eurasiantech(self):
         proc1 = subprocess.run(

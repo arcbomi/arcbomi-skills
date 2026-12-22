@@ -24,7 +24,15 @@ from zakup_eurasiantech import (
     search_url as et_search_url,
 )
 from zakup_login import login
-from zakup_public import ORIGIN, find_lots, lot_summary, procurement_workspace, public_json, resolve_lot
+from zakup_public import (
+    ORIGIN,
+    find_lots,
+    lot_summary,
+    procurement_workspace,
+    prune_selecting,
+    public_json,
+    resolve_lot,
+)
 
 # Fallback document group IDs when group names are absent/unrecognized:
 # 1006/1043: contract (ЗЦП/ОИ); 1007/1008/1015/1044: spec (ЗЦП/ОИ/other methods).
@@ -170,14 +178,17 @@ class DownloadError(Exception):
 def document_bytes(document):
     url = document["url"]
     parts = urlsplit(url)
-    # Allow *.goszakup.gov.kz ONLY for direct file download URLs returned by
-    # zakup.gov.kz's unified API (general-files/, e.g. v3bl.goszakup.gov.kz/files/download_file/...).
-    # Never use legacy portals for search, browsing, or scraping.
-    if parts.scheme != "https" or not parts.hostname or not (
-        parts.hostname in {"zakup.gov.kz", "goszakup.gov.kz"}
-        or parts.hostname.endswith(".goszakup.gov.kz")
-    ):
-        raise ValueError(f"Unexpected document host: {parts.hostname or url}")
+    # Allow *.goszakup.gov.kz ONLY for direct file download URLs (/files/download_file/...)
+    # returned by zakup.gov.kz's unified API (general-files/).
+    # Never use legacy portals for search, browsing, cabinet navigation, or scraping.
+    is_unified = parts.hostname == "zakup.gov.kz"
+    is_file_cdn = bool(
+        parts.hostname
+        and (parts.hostname == "goszakup.gov.kz" or parts.hostname.endswith(".goszakup.gov.kz"))
+        and parts.path.startswith("/files/download_file/")
+    )
+    if parts.scheme != "https" or not (is_unified or is_file_cdn):
+        raise ValueError(f"Unexpected document host or legacy portal URL: {url}")
     # File CDN behind zakup.gov.kz can be slow and flaky, so retry with growing timeouts.
     last = None
     for timeout in (30, 60, 90):
@@ -500,12 +511,15 @@ def platform_name(value):
         "gov": "gov",
         "goszakup": "gov",
         "zakup": "gov",
+        "samruk": "samruk",
+        "samruk-kazyna": "samruk",
+        "sk": "samruk",
         "eurasiantech": "eurasiantech",
         "eurasiantech-tender": "eurasiantech",
         "et": "eurasiantech",
     }
     if normalized not in aliases:
-        raise argparse.ArgumentTypeError("expected 'gov' or 'eurasiantech'")
+        raise argparse.ArgumentTypeError("expected 'gov', 'samruk', or 'eurasiantech'")
     return aliases[normalized]
 
 
@@ -566,13 +580,13 @@ def main():
     search = commands.add_parser("search", help="print the lot search URL")
     search.add_argument("query", help="lot keyword or phrase")
     search.add_argument("--platform", type=platform_name, default="gov",
-                        help="procurement platform: gov (default) or eurasiantech")
+                        help="procurement platform: gov (default), samruk, or eurasiantech")
     search.add_argument("--tab", choices=list(ET_TABS), default=None,
                         help="eurasiantech listing tab: active, archive, canceled (default: active)")
     find = commands.add_parser("find", help="list lots accepting bids")
     find.add_argument("keywords", nargs="*", help="search terms (default: website procurement on gov, all active on eurasiantech)")
     find.add_argument("--platform", type=platform_name, default="gov",
-                      help="procurement platform: gov (default) or eurasiantech")
+                      help="procurement platform: gov (default), samruk, or eurasiantech")
     find.add_argument("--tab", choices=list(ET_TABS), default=None,
                       help="eurasiantech listing tab: active, archive, canceled (default: active)")
     find.add_argument("--limit", type=positive_limit, default=5, help="maximum lots (default: 5)")
@@ -582,8 +596,14 @@ def main():
     find.add_argument("--strict", action="store_true",
                       help="keep only lots whose title contains every word of a keyword phrase")
     find.add_argument("--new", action="store_true", help="also skip lots already being reviewed or tracked")
+    find.add_argument("--no-prune", action="store_true",
+                      help="skip auto-moving expired or invalid selecting/ items to giveup/")
     find.add_argument("--max-budget", type=lambda value: int(numeric_id(value)),
                       metavar="KZT", help="maximum lot budget in KZT")
+    prune = commands.add_parser("prune", help="move expired or invalid selecting/ items to giveup/")
+    prune.add_argument("--workspace", type=Path, help="procurement workspace with selecting, lost and giveup")
+    prune.add_argument("--dry-run", action="store_true", help="show what would be moved without modifying files")
+    prune.add_argument("--json", action="store_true", help="output JSON report")
     brief = commands.add_parser("brief", help="show public lot details and official document links")
     brief.add_argument("lot", help="published lot number (or eurasiantech purchase ID/number/URL)")
     brief.add_argument("--platform", type=platform_name, default="gov",
@@ -619,9 +639,31 @@ def main():
         application_status(args)
     elif args.command == "results":
         lot_results(args.lot, args.announcement, args.cabinet, args.save_protocol, args.session)
+    elif args.command == "prune":
+        workspace = args.workspace or procurement_workspace()
+        if args.workspace is not None and not workspace.is_dir():
+            sys.exit(f"Procurement workspace does not exist: {workspace}")
+        if workspace is None:
+            sys.exit("No procurement workspace found. Pass --workspace DIR.")
+        report = prune_selecting(workspace, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            verb = "Would move" if args.dry_run else "Moved"
+            for item in report["moved"]:
+                print(f"{verb} selecting/{Path(item['dir']).name} -> giveup/{Path(item['dest']).name} ({item['reason']})")
+            for item in report["errors"]:
+                print(f"Error checking selecting/{Path(item['dir']).name}: {item['reason']}", file=sys.stderr)
+            suffix = " (dry-run)" if args.dry_run else ""
+            print(
+                f"Prune{suffix}: {len(report['moved'])} moved, "
+                f"{len(report['kept'])} kept, {len(report['errors'])} errors."
+            )
     elif args.command in ("find", "brief"):
-        if args.platform == "gov" and args.tab is not None:
+        if args.platform != "eurasiantech" and args.tab is not None:
             parser.error("--tab is only supported with --platform eurasiantech")
+        if args.command == "brief" and args.platform == "samruk":
+            parser.error("use 'tenders inspect --lot <LOT_ID>' for Samruk-Kazyna lots")
         if args.command == "brief" and args.platform == "eurasiantech":
             unsupported = [
                 flag for flag, val in (("--text", args.text), ("--save", args.save), ("--announcement", args.announcement))
@@ -634,6 +676,15 @@ def main():
                 )
         try:
             if args.command == "find":
+                if args.platform == "samruk":
+                    if not args.keywords:
+                        parser.error("--platform samruk requires at least one keyword (or use 'tenders discover')")
+                    samruk_script = Path(__file__).resolve().parent / "samruk-search.py"
+                    cmd = [str(samruk_script), "--limit", str(args.limit)]
+                    if args.stream:
+                        cmd.append("--stream")
+                    cmd.extend(["--", *args.keywords])
+                    raise SystemExit(subprocess.run(cmd, check=False).returncode)
                 workspace = args.workspace or procurement_workspace()
                 if args.workspace is not None and not workspace.is_dir():
                     sys.exit(f"Procurement workspace does not exist: {workspace}")
@@ -643,6 +694,14 @@ def main():
                         args.strict, args.per_keyword or args.stream, args.stream, args.tab or "active",
                     )
                 else:
+                    if not args.no_prune and workspace is not None:
+                        pruned = prune_selecting(workspace)
+                        for item in pruned["moved"]:
+                            print(
+                                f"Auto-moved selecting/{Path(item['dir']).name} -> "
+                                f"giveup/{Path(item['dest']).name} ({item['reason']})",
+                                file=sys.stderr,
+                            )
                     find_lots(args.keywords, args.limit, workspace, args.new, args.max_budget, args.strict, args.per_keyword or args.stream, args.stream)
             else:
                 if args.platform == "eurasiantech":
@@ -659,10 +718,13 @@ def main():
         except OSError as error:
             sys.exit(f"Could not read the local archive or extraction tool: {error}")
     else:
-        if args.platform == "gov" and args.tab is not None:
+        if args.platform != "eurasiantech" and args.tab is not None:
             parser.error("--tab is only supported with --platform eurasiantech")
         if args.platform == "eurasiantech":
             print(et_search_url(args.query, tab=args.tab or "active"))
+        elif args.platform == "samruk":
+            params = urlencode({"tabs": "lot", "q": args.query, "adst": "PUBLISHED", "lst": "PUBLISHED", "page": 1})
+            print(f"https://zakup.sk.kz/#/ext?{params}")
         else:
             params = urlencode({"limit": 20, "q": args.query, "system_id__in": "1__2__3__6__7"})
             print(f"{ORIGIN}/home/lots?{params}")

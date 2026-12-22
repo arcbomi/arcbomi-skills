@@ -1,13 +1,14 @@
 """Public Goszakup API, lot search and summaries."""
 import json
 import re
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
@@ -16,6 +17,8 @@ PUBLIC_API = f"{ORIGIN}/api/core/api/public"
 ALMATY = ZoneInfo("Asia/Almaty")
 WEBSITE_KEYWORDS = ("сайт", "620230.000.000003", "631112.000.000000", "информационной системы")
 WEBSITE_NAME = re.compile(r"сайт|хостинг|интернет[- ]ресурс|\bweb\b", re.I)
+ANNOUNCEMENT_PREFIX_RE = re.compile(r"^([0-9]+-[0-9]+)")
+LOT_NUMBER_RE = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])[0-9]+-[A-ZА-ЯЁ]+[0-9]+(?![0-9A-Za-zА-Яа-яЁё])")
 
 
 def public_json(path):
@@ -97,22 +100,305 @@ def tracked_lots(workspace, include_selecting):
     lots, announcements = set(), set()
     if not workspace or not workspace.is_dir():
         return lots, announcements
-    for record in (workspace / "giveup").glob("*.md"):
+    giveup_dir = workspace / "giveup"
+    for record in giveup_dir.glob("*.md"):
         if not record.is_file():
             continue
-        numbers = re.findall(r"\b[0-9]+-[A-ZА-Я]+[0-9]+\b", record.read_text(encoding="utf-8", errors="ignore").upper())
+        numbers = LOT_NUMBER_RE.findall(record.read_text(encoding="utf-8", errors="ignore").upper())
         lots.update(numbers)
         if not numbers and re.fullmatch(r"[0-9]+-[0-9]+", record.stem):
             announcements.add(record.stem)
+    for entry in giveup_dir.glob("*/"):
+        if not entry.is_dir():
+            continue
+        match = ANNOUNCEMENT_PREFIX_RE.match(entry.name)
+        if match:
+            announcements.add(match.group(1))
+        lots.update(LOT_NUMBER_RE.findall(entry.name.upper()))
     directories = [workspace / "lost"]
     if include_selecting:
         directories.extend([workspace / "selecting", workspace])
     for directory in directories:
         for entry in directory.glob("*/"):
-            match = re.match(r"^([0-9]+-[0-9]+)", entry.name)
+            match = ANNOUNCEMENT_PREFIX_RE.match(entry.name)
             if match:
                 announcements.add(match.group(1))
     return lots, announcements
+
+
+def _extract_dir_lot_numbers(entry):
+    found = []
+    found.extend(LOT_NUMBER_RE.findall(entry.name.upper()))
+    lot_json = entry / "lot.json"
+    if lot_json.is_file():
+        raw = lot_json.read_text(encoding="utf-8", errors="ignore")
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                for key in ("lot_number", "lot"):
+                    val = data.get(key)
+                    if isinstance(val, str):
+                        found.extend(LOT_NUMBER_RE.findall(val.upper()))
+        except ValueError:
+            pass
+        found.extend(LOT_NUMBER_RE.findall(raw.upper()))
+    for md_file in sorted(entry.glob("*.md")):
+        if md_file.is_file():
+            found.extend(LOT_NUMBER_RE.findall(md_file.read_text(encoding="utf-8", errors="ignore").upper()))
+    return list(dict.fromkeys(found))
+
+
+def _lot_announcement_number(lot):
+    ann_num = lot.get("announcement_number")
+    if ann_num:
+        return str(ann_num).strip()
+    ann_obj = lot.get("announcement")
+    if isinstance(ann_obj, dict) and ann_obj.get("number"):
+        return str(ann_obj["number"]).strip()
+    return ""
+
+
+def _lot_status_info(lot):
+    status_obj = lot.get("status") if isinstance(lot.get("status"), dict) else {}
+    status_id = status_obj.get("id")
+    status_name = (
+        lot.get("status_name")
+        or status_obj.get("name_ru")
+        or status_obj.get("name")
+        or (str(status_id) if status_id is not None else "unknown")
+    )
+    return status_id, status_name
+
+
+def _parse_deadline(value):
+    if not value:
+        return None, None
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None, None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ALMATY)
+    dt_almaty = dt.astimezone(ALMATY)
+    return dt_almaty, dt_almaty.isoformat()
+
+
+def _format_budget(value):
+    if value is None:
+        return "unknown"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return f"{int(num):,}" if num.is_integer() else f"{num:,.2f}"
+
+
+def _unique_dest(giveup_dir, name):
+    dest = giveup_dir / name
+    if not dest.exists():
+        return dest
+    suffix = 2
+    while True:
+        candidate = giveup_dir / f"{name}_{suffix}"
+        if not candidate.exists():
+            return candidate
+        suffix += 1
+
+
+def _write_giveup_note(giveup_dir, ann, entry_name, dest_name, now, reason, lot_obj, fallback_lot):
+    note_path = giveup_dir / f"{ann}.md"
+    if note_path.exists():
+        return
+    if lot_obj:
+        customers = lot_obj.get("customers") or []
+        buyer = ", ".join(c.get("name_ru", "") for c in customers if isinstance(c, dict) and c.get("name_ru"))
+        buyer = buyer or lot_obj.get("organization_name") or ""
+        title_or_buyer = lot_obj.get("announcement_name_ru") or lot_obj.get("name_ru") or buyer or entry_name
+        lot_str = (lot_obj.get("lot_number") or "").strip() or fallback_lot or "unknown"
+        method = lot_obj.get("purchase_method_name") or "unknown"
+        budget = _format_budget(lot_obj.get("total_price"))
+        _, status_name = _lot_status_info(lot_obj)
+        _, deadline_almaty = _parse_deadline(lot_obj.get("offer_end_date"))
+        deadline_str = deadline_almaty or "unknown"
+        ann_id = lot_obj.get("announcement_id")
+        lot_id = lot_obj.get("id")
+        url = f"{ORIGIN}/announcement/{ann_id}#lot-{lot_id}" if ann_id and lot_id else None
+    else:
+        title_or_buyer = entry_name
+        lot_str = fallback_lot or "unknown"
+        method = "unknown"
+        budget = "unknown"
+        status_name = "not found"
+        deadline_str = "unknown"
+        url = None
+
+    sources = (
+        f"[Official announcement]({url}) · [Archived folder]({dest_name}/)"
+        if url
+        else f"[Archived folder]({dest_name}/)"
+    )
+    content = (
+        f"# {ann} · {title_or_buyer}\n\n"
+        f"- Decision — auto-moved from `selecting/` to `giveup/` on {now.strftime('%Y-%m-%d')} (Almaty time): {reason}.\n"
+        f"- Lot `{lot_str}` · {method} · budget `{budget} KZT`.\n"
+        f"- Status — `{status_name}`.\n"
+        f"- Bid deadline `{deadline_str}` (Almaty, UTC+5).\n"
+        f"- Sources · {sources}\n"
+    )
+    note_path.write_text(content, encoding="utf-8")
+
+
+def prune_selecting(workspace, *, now=None, dry_run=False, fetcher=public_json):
+    result = {"moved": [], "kept": [], "errors": [], "dry_run": bool(dry_run)}
+    if not workspace:
+        return result
+    workspace = Path(workspace)
+    selecting_dir = workspace / "selecting"
+    if not selecting_dir.is_dir():
+        return result
+
+    if now is None:
+        now_dt = datetime.now(ALMATY)
+    elif now.tzinfo is None:
+        now_dt = now.replace(tzinfo=ALMATY)
+    else:
+        now_dt = now.astimezone(ALMATY)
+
+    giveup_dir = workspace / "giveup"
+
+    for entry in sorted(selecting_dir.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        match = ANNOUNCEMENT_PREFIX_RE.match(entry.name)
+        if not match:
+            continue
+        ann = match.group(1)
+        extracted_lots = _extract_dir_lot_numbers(entry)
+        extracted_set = set(extracted_lots)
+        fallback_lot = extracted_lots[0] if len(extracted_lots) == 1 else (
+            ",".join(extracted_lots) if extracted_lots else None
+        )
+
+        matched = []
+        try:
+            if len(extracted_lots) == 1:
+                data = fetcher(f"lots/?limit=20&q={quote(extracted_lots[0])}")
+                results = data.get("results") or []
+                by_lot = [
+                    lot for lot in results
+                    if str(lot.get("lot_number") or "").strip().upper() in extracted_set
+                ]
+                by_lot_and_ann = [lot for lot in by_lot if _lot_announcement_number(lot) == ann]
+                matched = by_lot_and_ann or by_lot
+
+            if not matched:
+                data = fetcher(f"lots/?limit=20&q={quote(ann)}")
+                results = data.get("results") or []
+                if extracted_set:
+                    by_lot = [
+                        lot for lot in results
+                        if str(lot.get("lot_number") or "").strip().upper() in extracted_set
+                    ]
+                    matched = by_lot or [lot for lot in results if _lot_announcement_number(lot) == ann]
+                else:
+                    matched = [lot for lot in results if _lot_announcement_number(lot) == ann]
+        except (URLError, HTTPError, TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            result["errors"].append({
+                "announcement": ann,
+                "lot": fallback_lot,
+                "dir": str(entry),
+                "dest": None,
+                "reason": f"error: {exc}",
+                "status": None,
+                "deadline_almaty": None,
+            })
+            continue
+
+        if not matched:
+            primary_lot = None
+            primary_status = None
+            primary_deadline = None
+            reason = "invalid: not found on zakup.gov.kz"
+            is_open = False
+        else:
+            open_lot = None
+            open_status = None
+            open_deadline = None
+            for lot in matched:
+                status_id, status_name = _lot_status_info(lot)
+                end_dt, end_almaty = _parse_deadline(lot.get("offer_end_date"))
+                if status_id in (7, 9) and end_dt is not None and end_dt > now_dt:
+                    open_lot = lot
+                    open_status = status_name
+                    open_deadline = end_almaty
+                    break
+
+            if open_lot is not None:
+                is_open = True
+                primary_lot = open_lot
+                primary_status = open_status
+                primary_deadline = open_deadline
+                reason = "open"
+            else:
+                is_open = False
+                primary_lot = matched[0]
+                _, primary_status = _lot_status_info(primary_lot)
+                end_dt, primary_deadline = _parse_deadline(primary_lot.get("offer_end_date"))
+                if end_dt is not None and end_dt <= now_dt:
+                    reason = f"expired: bid deadline passed ({primary_deadline})"
+                    if primary_status:
+                        reason = f"{reason} ({primary_status})"
+                else:
+                    reason = f"invalid: status is {primary_status}"
+
+        lot_label = (
+            str(primary_lot.get("lot_number") or "").strip()
+            if primary_lot and primary_lot.get("lot_number")
+            else fallback_lot
+        )
+
+        if is_open:
+            result["kept"].append({
+                "announcement": ann,
+                "lot": lot_label,
+                "dir": str(entry),
+                "dest": None,
+                "reason": reason,
+                "status": primary_status,
+                "deadline_almaty": primary_deadline,
+            })
+            continue
+
+        dest = _unique_dest(giveup_dir, entry.name)
+        if not dry_run:
+            giveup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(entry), str(dest))
+            history_path = dest / "history.jsonl"
+            if history_path.is_file():
+                record = {
+                    "at": now_dt.isoformat(),
+                    "from": "selecting",
+                    "to": "giveup",
+                    "evidence": reason,
+                }
+                with history_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            else:
+                _write_giveup_note(
+                    giveup_dir, ann, entry.name, dest.name, now_dt, reason, primary_lot, fallback_lot
+                )
+
+        result["moved"].append({
+            "announcement": ann,
+            "lot": lot_label,
+            "dir": str(entry),
+            "dest": str(dest),
+            "reason": reason,
+            "status": primary_status,
+            "deadline_almaty": primary_deadline,
+        })
+
+    return result
 
 
 def open_lots(keyword, now):
