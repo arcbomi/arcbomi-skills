@@ -25,6 +25,9 @@ EXCLUDE_NAMES = {".git", "__pycache__", ".DS_Store", ".gitignore"}
 EXCLUDE_GLOBS = ("*.pyc",)
 
 FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n(.*?)^---[^\S\n]*(?:\n|\Z)", re.M | re.S)
+INDEX_READ_LINE_RE = re.compile(
+    r"^Read (.+)/<category>/<skill>/SKILL\.md before proceeding\.$", re.M
+)
 
 
 def load_sources() -> dict:
@@ -147,8 +150,10 @@ def install_group_from_git(repo: str, subpath: str | None, category_dir: Path) -
 def install_from_npx_skills(repo: str, skill_name: str, dest: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="skills-sync-npx-") as tmpdir:
         env = os.environ.copy()
+        env.pop("GH_TOKEN", None)
+        env.pop("GITHUB_TOKEN", None)
         env["DO_NOT_TRACK"] = "1"
-        cmd = ["npx", "skills", "add", repo, "--skill", skill_name, "--copy", "-y"]
+        cmd = ["npx", "--yes", "skills", "add", repo, "--skill", skill_name, "--copy", "-y"]
         res = subprocess.run(cmd, cwd=tmpdir, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(
@@ -324,30 +329,59 @@ def cmd_status(args: argparse.Namespace) -> int:
     if missing_disk:
         print(f"Warning: {len(missing_disk)} manifest entry(s) missing on disk: {', '.join(missing_disk)}")
 
-    print("\nSymlinks (~/.local/bin):")
     symlinks = sources.get("symlinks", {})
     all_ok = True
-    for bin_name, rel_target in symlinks.items():
-        link_path = LOCAL_BIN / bin_name
-        expected = (REPO_ROOT / rel_target).resolve()
-        if not link_path.is_symlink():
-            print(f"  MISSING  {link_path} -> {expected}")
-            all_ok = False
-        else:
-            actual = link_path.resolve()
-            if actual != expected:
-                print(f"  MISMATCH {link_path} -> {actual} (expected {expected})")
+    if getattr(args, "no_symlinks", False):
+        print("\nSymlink targets (repo-side only, --no-symlinks):")
+        for bin_name, rel_target in symlinks.items():
+            expected = (REPO_ROOT / rel_target).resolve()
+            if not expected.is_relative_to(REPO_ROOT):
+                print(f"  OUTSIDE  {bin_name} -> {rel_target} (escapes repo root)")
                 all_ok = False
-            elif not expected.exists():
-                print(f"  BROKEN   {link_path} -> {expected} (target missing)")
+            elif not expected.is_file():
+                print(f"  MISSING  {bin_name} -> {rel_target} (target missing)")
                 all_ok = False
             elif not os.access(expected, os.X_OK):
-                print(f"  NOEXEC   {link_path} -> {expected} (not executable)")
+                print(f"  NOEXEC   {bin_name} -> {rel_target} (not executable)")
                 all_ok = False
             else:
-                print(f"  OK       {link_path} -> {rel_target}")
+                print(f"  OK       {bin_name} -> {rel_target}")
+    else:
+        print("\nSymlinks (~/.local/bin):")
+        for bin_name, rel_target in symlinks.items():
+            link_path = LOCAL_BIN / bin_name
+            expected = (REPO_ROOT / rel_target).resolve()
+            if not link_path.is_symlink():
+                print(f"  MISSING  {link_path} -> {expected}")
+                all_ok = False
+            else:
+                actual = link_path.resolve()
+                if actual != expected:
+                    print(f"  MISMATCH {link_path} -> {actual} (expected {expected})")
+                    all_ok = False
+                elif not expected.is_file():
+                    print(f"  BROKEN   {link_path} -> {expected} (target missing)")
+                    all_ok = False
+                elif not os.access(expected, os.X_OK):
+                    print(f"  NOEXEC   {link_path} -> {expected} (not executable)")
+                    all_ok = False
+                else:
+                    print(f"  OK       {link_path} -> {rel_target}")
 
     return 0 if all_ok and not unlisted and not missing_disk else 1
+
+
+def resolve_index_display_dir() -> str:
+    env_dir = os.environ.get("SKILLS_LAZY_DISPLAY_DIR", "").strip()
+    if env_dir:
+        return env_dir.rstrip("/")
+    ci_val = os.environ.get("CI", "").strip().lower()
+    if ci_val not in ("", "0", "false") and INDEX_PATH.is_file():
+        existing = INDEX_PATH.read_text(encoding="utf-8", errors="replace")
+        m = INDEX_READ_LINE_RE.search(existing)
+        if m:
+            return m.group(1).rstrip("/")
+    return str(SKILLS_LAZY_DIR)
 
 
 def cmd_index(args: argparse.Namespace) -> int:
@@ -366,6 +400,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     )
     wrapped_desc = "\n".join(textwrap.wrap(desc, width=78, initial_indent="  ", subsequent_indent="  "))
 
+    display_dir = resolve_index_display_dir()
     lines = [
         "---",
         "name: lazy-skills",
@@ -375,7 +410,7 @@ def cmd_index(args: argparse.Namespace) -> int:
         "",
         "Lazy Skills",
         "",
-        f"Read {SKILLS_LAZY_DIR}/<category>/<skill>/SKILL.md before proceeding.",
+        f"Read {display_dir}/<category>/<skill>/SKILL.md before proceeding.",
         "Generated by 'skills-sync index'; do not hand-edit.",
         "",
     ]
@@ -441,11 +476,30 @@ def cmd_update(args: argparse.Namespace) -> int:
         print("Nothing to update (selected targets are local-only).")
         return 0
 
+    excluded: set[str] = set()
+    for raw in getattr(args, "exclude", None) or []:
+        for item in re.split(r"[,\s]+", raw.strip()):
+            if item:
+                excluded.add(item)
+    unknown_excluded = sorted(x for x in excluded if x not in skills_cfg and x not in groups)
+    if unknown_excluded:
+        print(
+            f"Warning: --exclude target(s) not found in manifest: {', '.join(unknown_excluded)}",
+            file=sys.stderr,
+        )
+    skip_private = bool(getattr(args, "skip_private", False))
+
     failures = 0
     changed = 0
 
     for gname in selected_groups:
         gcfg = groups[gname]
+        if gname in excluded:
+            print(f"Skipping excluded group '{gname}'")
+            continue
+        if skip_private and gcfg.get("private"):
+            print(f"Skipping private group '{gname}'")
+            continue
         cat_dir = SKILLS_LAZY_DIR / gcfg["category"]
         if args.dry_run:
             print(f"[dry-run] group '{gname}': git {gcfg['repo']} ({gcfg.get('subpath', '.')}) -> {cat_dir}/")
@@ -461,6 +515,12 @@ def cmd_update(args: argparse.Namespace) -> int:
 
     for sname in selected_skills:
         scfg = skills_cfg[sname]
+        if sname in excluded:
+            print(f"Skipping excluded skill '{sname}'")
+            continue
+        if skip_private and scfg.get("private"):
+            print(f"Skipping private skill '{sname}'")
+            continue
         method = scfg.get("method", "local")
         if method == "local":
             print(f"Skipping local skill '{sname}'")
@@ -713,12 +773,28 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Show skill counts by category and validate symlinks.")
+    p_status.add_argument(
+        "--no-symlinks",
+        action="store_true",
+        help="Skip ~/.local/bin symlink checks and only verify repo-side targets.",
+    )
     p_status.set_defaults(func=cmd_status)
 
     p_update = sub.add_parser("update", help="Update specific skills, categories, groups, or --all.")
     p_update.add_argument("targets", nargs="*", help="Skill name(s), group name(s), or category name(s).")
     p_update.add_argument("--all", action="store_true", help="Update all tracked skills and groups.")
     p_update.add_argument("--dry-run", action="store_true", help="Preview updates without modifying files.")
+    p_update.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Skill or group name(s) to exclude (space- or comma-separated; repeatable).",
+    )
+    p_update.add_argument(
+        "--skip-private",
+        action="store_true",
+        help="Skip skills or groups marked private in skills-sources.json.",
+    )
     p_update.set_defaults(func=cmd_update)
 
     p_add = sub.add_parser("add", help="Install a skill from GitHub and register it in skills-sources.json.")

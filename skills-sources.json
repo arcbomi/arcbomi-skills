@@ -167,7 +167,8 @@
     "aitu-lab": {
       "category": "kz-edu",
       "method": "git",
-      "repo": "arcbomi/aitu-lab"
+      "repo": "arcbomi/aitu-lab",
+      "private": true
     },
     "egov-kz": {
       "category": "kz-edu",
