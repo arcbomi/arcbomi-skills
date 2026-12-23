@@ -7,7 +7,7 @@
     "cad-eda": "CAD/EDA/3D (FreeCAD, build123d, PartCAD, Blender, KiCad, LibreCAD, WireViz)",
     "sim-docs": "Simulation/FEA & Docs (MuJoCo, CalculiX, Gmsh, PyVista, Typst, WeasyPrint)",
     "desktop-sec": "Desktop & Security (Linux computer-use, KeePassXC)",
-    "kz-edu": "KZ & Edu (AITU labs, eGov.kz, zakup.kz)",
+    "kz-edu": "KZ & Edu (uni labs, eGov.kz, zakup.kz)",
     "meta": "Meta (skill optimization)"
   },
   "groups": {
@@ -164,11 +164,10 @@
       "category": "desktop-sec",
       "method": "local"
     },
-    "aitu-lab": {
+    "uni-lab": {
       "category": "kz-edu",
       "method": "git",
-      "repo": "arcbomi/aitu-lab",
-      "private": true
+      "repo": "arcbomi/uni-lab"
     },
     "egov-kz": {
       "category": "kz-edu",

@@ -21,7 +21,7 @@ SKILLS_LAZY_DIR = REPO_ROOT / "skills-lazy"
 INDEX_PATH = REPO_ROOT / "skills" / "lazy-skills" / "SKILL.md"
 LOCAL_BIN = Path.home() / ".local" / "bin"
 
-EXCLUDE_NAMES = {".git", "__pycache__", ".DS_Store", ".gitignore"}
+EXCLUDE_NAMES = {".git", ".github", "__pycache__", ".DS_Store", ".gitignore"}
 EXCLUDE_GLOBS = ("*.pyc",)
 
 FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n(.*?)^---[^\S\n]*(?:\n|\Z)", re.M | re.S)
@@ -396,7 +396,7 @@ def cmd_index(args: argparse.Namespace) -> int:
         "gcloud, OCI, GitHub (gh), GSC/SEO, impeccable UI, "
         "CAD/EDA (FreeCAD, build123d, PartCAD, Blender, KiCad, LibreCAD, WireViz), "
         "Sim/Docs (MuJoCo, CalculiX, Gmsh, PyVista, Typst, WeasyPrint), "
-        "computer-use, KeePassXC, AITU, eGov.kz, zakup.kz, skill-optimizer."
+        "computer-use, KeePassXC, uni-lab, eGov.kz, zakup.kz, skill-optimizer."
     )
     wrapped_desc = "\n".join(textwrap.wrap(desc, width=78, initial_indent="  ", subsequent_indent="  "))
 

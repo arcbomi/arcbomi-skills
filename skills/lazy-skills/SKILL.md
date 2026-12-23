@@ -5,7 +5,7 @@ description: >-
   D1, DO, Turnstile, web-perf), gcloud, OCI, GitHub (gh), GSC/SEO, impeccable
   UI, CAD/EDA (FreeCAD, build123d, PartCAD, Blender, KiCad, LibreCAD,
   WireViz), Sim/Docs (MuJoCo, CalculiX, Gmsh, PyVista, Typst, WeasyPrint),
-  computer-use, KeePassXC, AITU, eGov.kz, zakup.kz, skill-optimizer.
+  computer-use, KeePassXC, uni-lab, eGov.kz, zakup.kz, skill-optimizer.
 ---
 
 Lazy Skills
@@ -27,6 +27,6 @@ sim-docs/: 'calculix' (Build, review, debug, and automate), 'gmsh' (Build, revie
 
 desktop-sec/: 'computer-use-linux' (Linux desktop observation), 'keepassxc' (passwords in the user's KeePassXC)
 
-kz-edu/: 'aitu-lab' (workflow for completing AITU), 'egov-kz' (documents on Kazakhstan's eGov.kz), 'zakup-kz' (Kazakhstan procurement)
+kz-edu/: 'egov-kz' (documents on Kazakhstan's eGov.kz), 'uni-lab' (workflow for completing university), 'zakup-kz' (Kazakhstan procurement)
 
 meta/: 'skill-optimizer' (skill tokens, compress)

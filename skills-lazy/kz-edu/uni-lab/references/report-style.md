@@ -3,7 +3,7 @@ Report Style, PDF Rendering, and Audit Reference
 Read this when writing the plain-text lab report, rendering the PDF, or auditing the final deliverables.
 
 1. Strict student report format ('Lab_<N>_Report.txt')
-Line 1: 'Lab <N>' only. Line 2: 'MUKHAT DAUREN EE2509' only. Never write 'Name:', 'Group:', 'Date:', or formal titles like 'LABORATORY WORK No. 1'.
+Line 1: 'Lab <N>' only. Line 2: '<Student Name> <Group>' only (always retrieve student name and group from the password manager — KeePassXC via the 'keepassxc' skill — whenever needed for report headers, filenames, or submission metadata, instead of hardcoding them). Never write 'Name:', 'Group:', 'Date:', or formal titles like 'LABORATORY WORK No. 1'.
 No filler sections: never add 'introduction', theory background, or 'tools and measurement apparatus' lists even if the worksheet mentions them.
 Combine analysis and conclusion into one short 'conclusion' section at the end. Do not repeat table rows in a separate step-by-step evaluation block.
 Pure plain text only: no '#' headings, no '**bold**', no '---' dividers, no Markdown tables or bordered boxes, and no photo captions ('Photo 1:...').
@@ -22,7 +22,7 @@ Keep comments inside '.asm' or source files short, minimal, and casual (like a t
 
 4. Direct PDF rendering (NO HTML-to-PDF)
 Never convert HTML to PDF or use browser print-to-PDF.
-Render directly with Python 'pycairo' ('cairo.PDFSurface', A4 '595.28 x 841.89', regular 'Sans 10.5', zero bold, full screenshots fitted to content width, higher 'max_h' around '560' for tall code screenshots, '[PAGEBREAK]' before major sections so calculations or headings never orphan, minimal bottom-right page numbers). Reuse '/home/dm/Lab2_Report/render_pdf.py' or '/home/dm/CS22xx_Lab2_Report/render_pdf.py'.
+Render directly with Python 'pycairo' ('cairo.PDFSurface', A4 '595.28 x 841.89', regular 'Sans 10.5', zero bold, full screenshots fitted to content width, higher 'max_h' around '560' for tall code screenshots, '[PAGEBREAK]' before major sections so calculations or headings never orphan, minimal bottom-right page numbers). Reuse '<lab_dir>/render_pdf.py' (e.g. from a prior '<CourseCode>_Lab_Report/render_pdf.py').
 
 5. Mandatory independent audit before finishing
 Before delivering, run a read-only 'research' subagent to visually inspect every page of the generated PDF ('read_file' with 'page_image') and grade every item against the original worksheet PDFs and 'SKILL.md' (checking port tabs in debug shots, expanded oscilloscope panes, voltage/frequency consistency with prose, zip contents with zero '~' backups, and zero clipping/orphan headings).

@@ -19,7 +19,7 @@ For switch-controlled inputs, verify the switch ground node is a proper 'Node' j
 Always close SimulIDE cleanly with 'pkill -TERM simulide' (or 'killall -TERM simulide') and delete '~/.local/share/simulide/backup.sim1' before launching so no recovery dialog blocks loading. Never 'SIGKILL' SimulIDE.
 When launching SimulIDE from Python 'subprocess.Popen', always pass 'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL' (unread 'PIPE' fills the 64KB buffer and deadlocks Qt/X11 repaint and 'xwd').
 Launch with 'QT_ACCESSIBILITY=1 QT_QPA_PLATFORM=xcb DISPLAY=:0 simulide <file.sim1>' (or on 'DISPLAY=:99' if 'Xvfb' is installed for invisible background capture).
-Reuse '/home/dm/Lab2_Report/capture_sim.py' (pure Python 'gi.repository.Atspi' invoking 'do_action(0)' on 'Zoom to fit', 'Start Simulation', and 'Expand', then 'xwininfo -root -tree' + 'xwd -id <wid> -silent' + 'ffmpeg'). Filter windows by size ('w > 1000' for main SimulIDE window, '600 <= w <= 800' for expanded 'Oscope') so 1x1 Qt helper windows are never selected.
+Reuse '<lab_dir>/capture_sim.py' (pure Python 'gi.repository.Atspi' invoking 'do_action(0)' on 'Zoom to fit', 'Start Simulation', and 'Expand', then 'xwininfo -root -tree' + 'xwd -id <wid> -silent' + 'ffmpeg'). Filter windows by size ('w > 1000' for main SimulIDE window, '600 <= w <= 800' for expanded 'Oscope') so 1x1 Qt helper windows are never selected.
 Composite the expanded 'Oscope' screenshot onto the blank right half of the main SimulIDE capture so both the full circuit and large waveform scales are visible together.
 For simulation videos (under Moodle's 40 MB limit), encode H.264 'yuv420p' ('-crf 24 -vf scale=1280:-2,fps=15') from the real OFF/ON SimulIDE captures with expanded oscilloscope visible.
 
