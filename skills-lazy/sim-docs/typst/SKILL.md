@@ -1,131 +1,136 @@
 ---
 name: typst
-description: >-
-  Compile declarative `.typ` markup, JSON data (`json("report.json")`), native
-  SVGs, and high-res PNGs into 100% vector, Ctrl+F-searchable A3/A4 engineering
-  PDF packs, BOM tables, and technical reports using Typst 0.15.1 CLI. Adapted
-  from lucifer1004/claude-skill-typst.
+description: 'Typst document creation and package development. Use when: (1) Working with .typ files, (2) User mentions typst, typst.toml, or typst-cli, (3) Creating or using Typst packages, (4) Developing document templates, (5) Converting Markdown/LaTeX to Typst'
 ---
 
-# Typst (Vector Engineering PDFs & Reports)
+# Typst
 
-Declarative `.typ` + `report.json` + vector `.svg` / `.png` → fast, deterministic vector PDF via headless `typst compile`. Adapted from [`lucifer1004/claude-skill-typst`](https://github.com/lucifer1004/claude-skill-typst) for **Typst 0.15.1**.
+This skill targets Typst 0.15+. For Typst 0.14.2, use the `typst-0.14.2`
+repository tag for the previous skill snapshot.
 
-## Local Setup
-
-- **Binary**: `/home/dm/.local/bin/typst` (`typst 0.15.1 (9dfd3a08)`)
-- **Fonts verified**: `"Noto Sans"`, `"Noto Sans CJK SC"`, `"DejaVu Sans"`, `"DejaVu Sans Mono"`, `"Liberation Sans"`, `"Libertinus Serif"` (`typst fonts` to list all)
-
-## Headless CLI Commands
+## Compilation
 
 ```bash
-# Compile .typ to vector PDF (output defaults to <input>.pdf)
-typst compile report.typ output.pdf
-
-# Set project root (for /assets/... imports) and pass JSON path via sys.inputs
-typst compile src/main.typ build/pack.pdf --root . --input data=report.json
-
-# Export pages to PNG for visual QA ({p} or {0p} required for multi-page)
-typst compile report.typ page-{0p}.png -f png --ppi 150
-
-# Deterministic / archival PDF builds
-typst compile report.typ out.pdf --pdf-standard a-4 --creation-timestamp "$SOURCE_DATE_EPOCH"
-
-# Introspect document headings / metadata & verify extracted text
-typst eval --in report.typ 'query(heading).len()'
-typst compile report.typ out.pdf && pdftotext out.pdf -
+typst compile document.typ              # compile once → PDF
+typst compile document.typ output.pdf   # explicit output path
+typst compile document.typ -f png       # export as PNG image
+typst compile src/main.typ --root .     # set project root for /path imports
+typst watch document.typ                # recompile on change
+typst eval --in document.typ 'query(heading).len()'  # Typst 0.15+ introspection
 ```
 
-## A3 / A4 Engineering Pack Layout
+For command options beyond this quick reference, see [cli.md](cli.md).
+
+Agent verification — choose by what you need to check (see [debug.md](debug.md) for details):
+
+| Method      | Command                                                                 | Best for                                  |
+| ----------- | ----------------------------------------------------------------------- | ----------------------------------------- |
+| HTML export | `typst compile doc.typ /dev/stdout -f html --features html 2>/dev/null` | Text content, structure, headings, tables |
+| PNG export  | `typst compile doc.typ page-{p}.png -f png`                             | Visual layout, alignment, spacing, fonts  |
+| pdftotext   | `typst compile doc.typ && pdftotext doc.pdf -`                          | Fallback for page-specific content        |
+
+## Minimal Document
 
 ```typst
-#set page(
-  paper: "a3",        // or "a4"
-  flipped: true,      // true = landscape
-  margin: (top: 18mm, bottom: 14mm, x: 14mm),
-  header: context [
-    #set text(size: 8pt, fill: luma(100))
-    *ENG-PACK-01* · Rev A #h(1fr) Sheet #counter(page).display("1 / 1", both: true)
-    #v(-4pt)
-    #line(length: 100%, stroke: 0.4pt + luma(180))
-  ],
-  footer: context [
-    #set text(size: 8pt, fill: luma(100))
-    CONFIDENTIAL #h(1fr) Generated with Typst #sys.version
-  ],
-)
-#set text(font: ("Noto Sans", "Noto Sans CJK SC", "DejaVu Sans"), size: 9.5pt, lang: "en")
-#set heading(numbering: "1.1")
-#show raw: set text(font: "DejaVu Sans Mono", size: 8.5pt)
+#set page(paper: "a4", margin: 2cm)
+#set text(size: 11pt)
+
+= Title
+
+Content goes here.
 ```
 
-Use `grid(...)` (borderless) for multi-panel engineering sheets (e.g. schematic + KPI cards + isometric render):
+## Writing Documents
 
-```typst
-#grid(
-  columns: (1.4fr, 1fr),
-  gutter: 10mm,
-  figure(image("harness.svg", width: 100%), caption: [Wiring Harness (Vector SVG)]),
-  [
-    #figure(image("assembly.png", width: 100%), caption: [3D CAD Render])
-    #v(4mm)
-    // Summary table or KPI block here
-  ],
-)
+**Starting a new document?** Copy the closest recipe from [Examples](#examples) below — it's faster than starting blank and each row names the docs to read next.
+
+| When you need to...                                | Read                           |
+| -------------------------------------------------- | ------------------------------ |
+| Learn syntax, imports, functions, control flow     | [basics.md](basics.md)         |
+| Learn data types, operators, string/array methods  | [types.md](types.md)           |
+| Style pages, headings, figures, layout             | [styling.md](styling.md)       |
+| Tables, grids, cell spans, borders, data tables    | [tables.md](tables.md)         |
+| Academic papers, bibliography, theorems, equations | [academic.md](academic.md)     |
+| Convert from Markdown or LaTeX                     | [conversion.md](conversion.md) |
+| Upgrade older Typst code, 0.15 breaking changes    | [migration.md](migration.md)   |
+| Use Typst CLI commands and build options           | [cli.md](cli.md)               |
+| Extract data from documents, multi-pass builds     | [query.md](query.md)           |
+
+## Developing Packages and Templates
+
+| When you need to...                            | Read                       |
+| ---------------------------------------------- | -------------------------- |
+| State, counters, in-document `query()`, XML    | [advanced.md](advanced.md) |
+| CLI introspection, metadata export, multi-pass | [query.md](query.md)       |
+| Create a reusable template function            | [template.md](template.md) |
+| Create or publish a package                    | [package.md](package.md)   |
+| Verify output (HTML/PNG/pdftotext, repr)       | [debug.md](debug.md)       |
+| Profile performance (--timings, hotspots)      | [perf.md](perf.md)         |
+
+[basics.md](basics.md) and [types.md](types.md) are also the foundation for developers.
+
+## Finding Packages
+
+Search the embedded index of Typst Universe packages (updated weekly):
+
+```bash
+python3 scripts/search-packages.py "what you need"
+python3 scripts/search-packages.py "chart" --category visualization
+python3 scripts/search-packages.py --category cv --top 5
+python3 scripts/search-packages.py --list-categories
 ```
 
-## Native SVG & Image Embedding
+## Common Errors
 
-- **File SVG (100% vector at infinite zoom)**: `image("diagram.svg", width: 100%)` — ideal for WireViz, LibreCAD `dxf2svg`, and matplotlib SVGs.
-- **In-memory SVG string (Typst 0.15+)**: `image(bytes(svg_str), format: "svg", width: 100%)`.
-- **High-DPI raster**: `image("render.png", width: 100%)` — ideal for Blender/PyVista renders.
-- **Sizing**: Prefer relative widths (`100%`, `1fr` inside `grid`) or physical units (`120mm`). Use `fit: "contain"` inside fixed-height boxes (`box(height: 80mm, image("fig.svg", height: 100%, fit: "contain"))`).
+| Error                                            | Cause                        | Fix                                                  |
+| ------------------------------------------------ | ---------------------------- | ---------------------------------------------------- |
+| "unknown variable"                               | Undefined identifier         | Check spelling, ensure `#let` before use             |
+| "expected X, found Y"                            | Type mismatch                | Check function signature in docs                     |
+| "file not found"                                 | Bad import path              | Paths resolve relative to current file               |
+| "unknown font"                                   | Font not installed           | Use system fonts or web-safe alternatives            |
+| "maximum function call depth exceeded"           | Deep recursion               | Use iteration instead                                |
+| "can only be used when context is known"         | Missing `context` wrapper    | Wrap in `context { ... }`                            |
+| "unexpected argument"                            | `=` instead of `:` for args  | Named args use `:` syntax: `func(name: value)`       |
+| "variables from outside are read-only"           | Mutating captured variable   | Use loop accumulation or `state()` — see advanced.md |
+| "expected content, found string" (or vice versa) | Content/string type mismatch | Use `[#str-var]` to embed string in content          |
+| set/show rule has no effect                      | Rule placed after content    | Place set/show rules before the content they target  |
 
-## JSON Data Loading (`json("report.json")`)
+## Examples
 
-`json(...)` reads a JSON file relative to the `.typ` file (or `--root` if leading `/`) and returns native Typst dictionaries/arrays with preserved numbers and booleans. Use `str(...)` when passing numbers into table cells.
+Copy the closest starter, adjust, compile. For CVs, letters, or slides, search packages: `python3 scripts/search-packages.py --category cv` (or `letter`, `presentation`).
 
-```typst
-#let data-path = sys.inputs.at("data", default: "report.json")
-#let report = json(data-path)
+| Example                                             | Start here when you want...              | Next read                                        |
+| --------------------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| [basic-document.typ](examples/basic-document.typ)   | A short note or memo                     | [basics.md](basics.md), [styling.md](styling.md) |
+| [styled-document.typ](examples/styled-document.typ) | A multi-section report with page styling | [styling.md](styling.md), [tables.md](tables.md) |
+| [template-report.typ](examples/template-report.typ) | A reusable template for a series         | [template.md](template.md)                       |
+| [tables-showcase.typ](examples/tables-showcase.typ) | A data-heavy doc (tables, CSV/JSON)      | [tables.md](tables.md), [types.md](types.md)     |
+| [academic-paper.typ](examples/academic-paper.typ)   | A paper with citations, theorems, math   | [academic.md](academic.md)                       |
+| [query-export.typ](examples/query-export.typ)       | Metadata export or multi-pass builds     | [query.md](query.md)                             |
+| [package-example/](examples/package-example/)       | A publishable package                    | [package.md](package.md)                         |
 
-= #report.title (#report.rev)
+## Dependencies
 
-Status: *#report.summary.status* · Mass: *#report.summary.mass_kg kg*
+- **typst CLI 0.15+ recommended**: Install from https://typst.app or via package manager
+  - macOS: `brew install typst`
+  - Linux: `cargo install typst-cli`
+  - Windows: `winget install typst`
+- **pdftotext** (optional): For text-level output verification
+- **Python 3.10+** (optional): For package search and validation scripts
+- **jq** (optional): For parsing JSON output from `typst eval` in shell scripts
 
-#table(
-  columns: (auto, 1fr, auto, auto),
-  align: (left, left, right, right),
-  inset: (x: 6pt, y: 4pt),
-  stroke: (x: none, y: 0.4pt + luma(200)),
-  fill: (_, y) => if y == 0 { rgb("#1e293b") } else if calc.odd(y) { luma(246) },
-  table.header(
-    ..("Part ID", "Description", "Qty", "Mass (kg)").map(h => text(fill: white, weight: "bold", h)),
-  ),
-  ..report.bom.map(item => (
-    raw(item.id),
-    item.desc,
-    str(item.qty),
-    str(item.mass_kg),
-  )).flatten(),
-)
+## API Reference Search
+
+Search the embedded index of Typst API functions, methods, and constructors:
+
+```bash
+python3 scripts/search-api.py "image width fit"
+python3 scripts/search-api.py "color lighten" --kind method
+python3 scripts/search-api.py --name str.position -v
+python3 scripts/search-api.py "rightarrow" --kind symbol   # LaTeX names work
+python3 scripts/search-api.py --list-categories
 ```
 
-## Tables Quick Reference
+## Ecosystem Tools
 
-- **Repeating header/footer across page breaks**: wrap header rows in `table.header(...)` and footer rows in `table.footer(...)`.
-- **Cell spanning**: `table.cell(colspan: 2, align: right)[*Total*]` or `table.cell(rowspan: 2)[Group]`.
-- **Booktabs / engineering rules**: set `stroke: none` and insert `table.hline(stroke: 1.2pt)` / `table.hline(stroke: 0.5pt)` explicitly.
-- **Keep figure + caption together**: wrap large tables in `#figure(table(...), caption: [...], kind: table) <tbl-bom>` and cross-reference via `@tbl-bom`.
-
-## Typst 0.15+ Rules & Gotchas
-
-| Removed / Avoid (≤ 0.14) | Use in Typst 0.15+ |
-|---|---|
-| `image.decode(str)` / `json.decode(str)` | `image(bytes(str))` / `json(bytes(str))` |
-| `path(...)` drawing primitive | `curve(...)` (`path` is now a filesystem type) |
-| `pattern(...)` | `tiling(...)` |
-| `pdf.embed(...)` | `pdf.attach(...)` |
-| `typst query doc.typ "<sel>"` | `typst eval --in doc.typ 'query(<sel>)'` |
-| Backslashes in paths | Forward slashes `/` only |
-| Unescaped `@` or `#` in text | `\@` / `\#` (or `raw(...)` for IDs/emails) |
+Ecosystem tools: **tinymist** (LSP/editor), **typstyle** (formatter), **typst-package-check** (package validator), **tytanic** (visual test runner). For package tooling details, see [package.md](package.md).
