@@ -3,7 +3,14 @@ title = "arcbomi-skills gitleaks config"
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "Upstream Cloudflare docs placeholder API key example"
-paths = ['''^skills-lazy/cloudflare/workers-best-practices/references/configuration\.md$''']
-regexes = ['''sk-live-abc123\.\.\.''']
+[allowlist]
+description = "Verified upstream documentation and test placeholder examples"
+condition = "AND"
+paths = [
+  '''^skills-lazy/cloudflare/workers-best-practices/references/configuration\.md$''',
+  '''^skills-lazy/cloud/oci/functions/oci-functions-deploy/tests/test_skill_contract\.sh$''',
+]
+regexes = [
+  '''^sk-live-abc123(\.\.\.)?$''',
+  '''^dXNlcjp0b2tlbg==$''',
+]
