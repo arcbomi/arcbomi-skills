@@ -80,6 +80,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
           token: ${{ secrets.SKILLS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
@@ -122,34 +123,79 @@ jobs:
           ./scripts/skills-sync index
           ./scripts/skills-sync status --no-symlinks
 
-      - name: Create or update pull request
+      - name: Check for changes
+        id: changes
         if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ secrets.SKILLS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "$(git status --porcelain -- skills-lazy/ skills/lazy-skills/SKILL.md skills-sources.json)" ]]; then
+          if [[ -n "$(git status --porcelain -- skills-lazy/ skills/lazy-skills/SKILL.md skills-sources.json)" ]]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
             echo "All skills are already up to date."
-            exit 0
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Commit changes locally
+        id: commit
+        if: ${{ !inputs.dry_run && steps.changes.outputs.has_changes == 'true' }}
+        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           BRANCH="chore/skills-sync"
           git checkout -B "$BRANCH"
-          git add skills-lazy/ skills/lazy-skills/SKILL.md skills-sources.json
+          git add -A -- skills-lazy/ skills/lazy-skills/SKILL.md skills-sources.json
 
           if git diff --cached --quiet; then
             echo "All skills are already up to date."
+            echo "created=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           changed_files=$(git diff --cached --name-only | wc -l | tr -d ' ')
           git commit -m "chore(skills): sync upstream skills" -m "Updated ${changed_files} file(s)."
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "changed_files=${changed_files}" >> "$GITHUB_OUTPUT"
+
+      - name: Security gate (forbidden files & auth tokens)
+        if: ${{ !inputs.dry_run && steps.commit.outputs.created == 'true' }}
+        run: |
+          set -euo pipefail
+          forbidden=$(git ls-files \
+            | grep -E '(^|/)\.playwright-cli/|\.log$|\.kdbx$|\.keyx$|\.p12$|\.pfx$|\.pem$|\.key$|\.jks$|\.keystore$|\.ppk$|\.har$|(^\.?|/\.)env(\.|$)|(^|/)(id_rsa|id_ed25519)(\.|$)|(^|/)([^/]*storageState[^/]*|[^/]*cookies[^/]*|credentials|[^/]*service-account[^/]*|token)\.json$' \
+            | grep -vE '(^|/)\.env(\.[^/]+)?\.(example|sample|template)$' || true)
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden sensitive files are tracked in git:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+          hits=$(git grep -nIE '(auth_token|access_token|id_token|refresh_token)=[A-Za-z0-9._-]{16,}|sso/callback\?code=[A-Za-z0-9._-]{16,}' -- ':!.github/workflows/security-audit.yml' ':!.github/workflows/skills-sync.yml' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::Potential live auth/SSO token found in tracked files:"
+            echo "$hits"
+            exit 1
+          fi
+
+      - name: Security gate (Gitleaks)
+        if: ${{ !inputs.dry_run && steps.commit.outputs.created == 'true' }}
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - name: Push branch, open PR, and auto-merge
+        if: ${{ !inputs.dry_run && steps.commit.outputs.created == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.SKILLS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          CHANGED_FILES: ${{ steps.commit.outputs.changed_files }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/skills-sync"
 
           if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
-            git fetch --depth=1 origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
             git push --force-with-lease origin "$BRANCH"
           else
             git push origin "$BRANCH"
@@ -159,7 +205,7 @@ jobs:
           pr_body=$(cat <<EOF
           Automated upstream skill sync via \`skills-sync update\`.
 
-          ### Summary (${changed_files} file(s) changed)
+          ### Summary (${CHANGED_FILES} file(s) changed)
 
           \`\`\`
           ${diff_stat}
@@ -167,10 +213,37 @@ jobs:
           EOF
           )
 
-          existing_pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
-          if [[ -n "$existing_pr" ]]; then
-            gh pr edit "$existing_pr" --title "chore(skills): sync upstream skills" --body "$pr_body"
-            echo "Updated PR #${existing_pr}"
+          pr_num=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$pr_num" ]]; then
+            gh pr edit "$pr_num" --title "chore(skills): sync upstream skills" --body "$pr_body"
+            echo "Updated PR #${pr_num}"
           else
-            gh pr create --base main --head "$BRANCH" --title "chore(skills): sync upstream skills" --body "$pr_body"
+            pr_url=$(gh pr create --base main --head "$BRANCH" --title "chore(skills): sync upstream skills" --body "$pr_body")
+            pr_num=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+            if [[ -z "$pr_num" && "$pr_url" =~ /pull/([0-9]+)$ ]]; then
+              pr_num="${BASH_REMATCH[1]}"
+            fi
+            echo "Created PR #${pr_num}"
+          fi
+
+          if [[ -z "$pr_num" ]]; then
+            echo "::error::Failed to determine PR number for branch ${BRANCH}."
+            exit 1
+          fi
+
+          merged=false
+          for attempt in 1 2 3; do
+            if gh pr merge "$pr_num" --squash --delete-branch; then
+              merged=true
+              break
+            fi
+            state=$(gh pr view "$pr_num" --json state --jq '.state' 2>/dev/null || true)
+            if [[ "$state" == "MERGED" ]]; then
+              merged=true
+              break
+            fi
+            sleep 3
+          done
+          if [[ "$merged" != "true" ]]; then
+            echo "::warning::Auto-merge failed; PR #${pr_num} left open for manual merge."
           fi
