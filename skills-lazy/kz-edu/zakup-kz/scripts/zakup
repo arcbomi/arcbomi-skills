@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Thin platform-first dispatcher for zakup-kz (goszakup, samruk, eurasiantech)."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from platforms.eurasiantech import cli as eurasiantech_cli  # noqa: E402
+from platforms.goszakup import cli as goszakup_cli  # noqa: E402
+from platforms.samruk import cli as samruk_cli  # noqa: E402
+from zakup_core.errors import (  # noqa: E402
+    CliUsageError,
+    WorkspaceConfigError,
+    ZakupArgumentParser,
+    ZakupError,
+    handle_cli_error,
+)
+from zakup_core.keywords import (  # noqa: E402
+    format_learn_report,
+    format_scan_docs_report,
+    learn_keywords,
+    list_keyword_sets,
+    load_keyword_set,
+    scan_docs,
+    validate_keyword_set,
+)
+from zakup_core.workspace import PLATFORM_ALIASES, resolve_workspace  # noqa: E402
+
+PLATFORM_DISPATCH = {
+    "goszakup": goszakup_cli.main,
+    "samruk": samruk_cli.main,
+    "eurasiantech": eurasiantech_cli.main,
+}
+
+LEGACY_COMMANDS = {
+    "preflight",
+    "login",
+    "search",
+    "find",
+    "prune",
+    "brief",
+    "results",
+    "status",
+}
+
+
+def _extract_legacy_platform(args):
+    """Extract and strip --platform <p> from legacy subcommand argv."""
+    platform = "goszakup"
+    cleaned = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == "--platform":
+            if idx + 1 >= len(args):
+                raise CliUsageError("Missing value for --platform")
+            raw = args[idx + 1].strip().lower()
+            if raw not in PLATFORM_ALIASES:
+                raise CliUsageError("expected 'gov', 'samruk', or 'eurasiantech'")
+            platform = PLATFORM_ALIASES[raw]
+            idx += 2
+            continue
+        if token.startswith("--platform="):
+            raw = token.split("=", 1)[1].strip().lower()
+            if raw not in PLATFORM_ALIASES:
+                raise CliUsageError("expected 'gov', 'samruk', or 'eurasiantech'")
+            platform = PLATFORM_ALIASES[raw]
+            idx += 1
+            continue
+        cleaned.append(token)
+        idx += 1
+    return platform, cleaned
+
+
+def _run_keywords_cmd(argv, want_json):
+    parser = ZakupArgumentParser(prog="zakup keywords", description="Manage workspace keyword sets (keywords/*.yaml).")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_list = sub.add_parser("list", help="list available keyword sets")
+    p_list.add_argument("--workspace", type=Path, default=None)
+    p_list.add_argument("--json", dest="json_output", action="store_true")
+
+    p_show = sub.add_parser("show", help="show a keyword set definition")
+    p_show.add_argument("name", help="keyword set name or path")
+    p_show.add_argument("--workspace", type=Path, default=None)
+    p_show.add_argument("--json", dest="json_output", action="store_true")
+
+    p_val = sub.add_parser("validate", help="validate one or all keyword sets")
+    p_val.add_argument("name", nargs="?", default=None, help="optional keyword set name")
+    p_val.add_argument("--workspace", type=Path, default=None)
+    p_val.add_argument("--json", dest="json_output", action="store_true")
+
+    p_learn = sub.add_parser("learn", help="suggest new ENS-TRU codes, phrases, and excludes from workspace history")
+    p_learn.add_argument("--workspace", type=Path, default=None)
+    p_learn.add_argument("--json", dest="json_output", action="store_true")
+
+    args = parser.parse_args(argv)
+    as_json = bool(args.json_output) or want_json
+    workspace = resolve_workspace(args.workspace, required=False)
+
+    if args.action == "list":
+        sets = list_keyword_sets(workspace=workspace)
+        if as_json:
+            print(json.dumps([ks.to_dict() for ks in sets], ensure_ascii=False))
+        else:
+            for ks in sets:
+                print(f"{ks.id}\t{ks.name}\t({len(ks.all_search_terms())} terms)\t{ks.source_path}")
+        return 0
+
+    if args.action == "show":
+        ks = load_keyword_set(args.name, workspace=workspace)
+        if as_json:
+            print(json.dumps(ks.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"ID: {ks.id}")
+            print(f"Name: {ks.name}")
+            print(f"Platforms: {', '.join(ks.platforms) or 'any'}")
+            print(f"TRU codes: {', '.join(ks.tru_codes) or '—'}")
+            print(f"Search terms (RU): {', '.join(ks.search_terms.get('ru') or []) or '—'}")
+            print(f"Search terms (KK): {', '.join(ks.search_terms.get('kk') or []) or '—'}")
+            print(f"Tech doc must_any: {', '.join(ks.tech_doc_terms.get('must_any') or []) or '—'}")
+            print(f"Tech doc boost: {', '.join(ks.tech_doc_terms.get('boost') or []) or '—'}")
+            print(f"Tech doc exclude: {', '.join(ks.tech_doc_terms.get('exclude') or []) or '—'}")
+            if ks.filters:
+                print(f"Filters: {json.dumps(ks.filters, ensure_ascii=False)}")
+        return 0
+
+    if args.action == "validate":
+        targets = [load_keyword_set(args.name, workspace=workspace)] if args.name else list_keyword_sets(workspace=workspace)
+        report = []
+        has_errors = False
+        for ks in targets:
+            issues = validate_keyword_set(ks)
+            if issues:
+                has_errors = True
+            report.append({"id": ks.id, "source_path": ks.source_path, "valid": not issues, "issues": issues})
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            for item in report:
+                status = "OK" if item["valid"] else f"INVALID ({'; '.join(item['issues'])})"
+                print(f"{item['id']}: {status}")
+        if has_errors:
+            raise WorkspaceConfigError("One or more keyword sets failed validation.")
+        return 0
+
+    if args.action == "learn":
+        report = learn_keywords(workspace=workspace)
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            print(format_learn_report(report))
+        return 0
+    return 0
+
+
+def _run_scan_docs_cmd(argv, want_json):
+    parser = ZakupArgumentParser(prog="zakup scan-docs", description="Scan lot docs against keyword set tech_doc_terms.")
+    parser.add_argument("path", type=Path, help="lot folder, docs/ directory, or document file")
+    parser.add_argument("--keywords", dest="keyword_sets", action="append", default=[], help="keyword set name(s)")
+    parser.add_argument("--workspace", type=Path, default=None)
+    parser.add_argument("--json", dest="json_output", action="store_true")
+    args = parser.parse_args(argv)
+    as_json = bool(args.json_output) or want_json
+    workspace = resolve_workspace(args.workspace, required=False)
+    report = scan_docs(args.path, args.keyword_sets or None, workspace=workspace)
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(format_scan_docs_report(report))
+    return 0
+
+
+def _print_help():
+    print(
+        "usage: zakup <platform|command> [args...]\n\n"
+        "Platforms (recommended):\n"
+        "  goszakup (gov)          Goszakup (zakup.gov.kz) CLI\n"
+        "  samruk (sk)             Samruk-Kazyna (zakup.sk.kz) CLI\n"
+        "  eurasiantech (et)       EurasianTech-Tender (eurasiantech-tender.kz) CLI\n\n"
+        "Cross-platform tools:\n"
+        "  keywords list|show|validate|learn   Manage root keywords/*.yaml sets & learn from history\n"
+        "  scan-docs <path>                    Scan lot docs against tech_doc_terms & key fields\n\n"
+        "Legacy top-level commands (supports --platform gov|samruk|eurasiantech):\n"
+        "  preflight, login, search, find, prune, brief, results, status\n"
+    )
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    want_json = "--json" in raw_argv
+    if not raw_argv or raw_argv[0] in ("-h", "--help"):
+        _print_help()
+        return 0
+
+    first = raw_argv[0]
+    rest = raw_argv[1:]
+
+    try:
+        # 1. Platform-first dispatch: `zakup goszakup ...`, `zakup samruk ...`, `zakup eurasiantech ...`
+        if first.lower() in PLATFORM_ALIASES:
+            canonical = PLATFORM_ALIASES[first.lower()]
+            return PLATFORM_DISPATCH[canonical](rest)
+
+        # 2. Cross-platform tools
+        if first == "keywords":
+            return _run_keywords_cmd(rest, want_json)
+        if first == "scan-docs":
+            return _run_scan_docs_cmd(rest, want_json)
+
+        # 3. Backward-compatible --platform routing for legacy top-level commands
+        if first in LEGACY_COMMANDS:
+            platform, cleaned = _extract_legacy_platform(rest)
+            if platform != "eurasiantech" and any(a == "--tab" or a.startswith("--tab=") for a in cleaned):
+                raise CliUsageError("--tab is only supported with --platform eurasiantech")
+            if first == "brief" and platform == "samruk":
+                raise CliUsageError("use 'zakup samruk inspect --lot <LOT_ID>' for Samruk-Kazyna lots")
+            if first == "brief" and platform == "eurasiantech":
+                unsupported = [
+                    flag for flag in ("--text", "--save", "--announcement")
+                    if any(a == flag or a.startswith(f"{flag}=") for a in cleaned)
+                ]
+                if unsupported:
+                    raise CliUsageError(
+                        f"{', '.join(unsupported)} not supported with --platform eurasiantech "
+                        "(specs and documents require authenticated browser login)"
+                    )
+            return PLATFORM_DISPATCH[platform]([first, *cleaned])
+
+        raise CliUsageError(
+            f"Unknown command or platform: {first!r}",
+            hint="Use `zakup goszakup`, `zakup samruk`, `zakup eurasiantech`, `zakup keywords`, or `zakup scan-docs`.",
+        )
+    except ZakupError as err:
+        return handle_cli_error(err, as_json=want_json)
+    except OSError as err:
+        return handle_cli_error(WorkspaceConfigError(str(err)), as_json=want_json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""CLI manager for syncing, adding, moving, removing, searching, and indexing lazy skills."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SOURCES_PATH = REPO_ROOT / "skills-sources.json"
+SKILLS_LAZY_DIR = REPO_ROOT / "skills-lazy"
+INDEX_PATH = REPO_ROOT / "skills" / "lazy-skills" / "SKILL.md"
+LOCAL_BIN = Path.home() / ".local" / "bin"
+
+EXCLUDE_NAMES = {".git", "__pycache__", ".DS_Store", ".gitignore"}
+EXCLUDE_GLOBS = ("*.pyc",)
+
+FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n(.*?)^---[^\S\n]*(?:\n|\Z)", re.M | re.S)
+
+
+def load_sources() -> dict:
+    with SOURCES_PATH.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_sources(data: dict) -> None:
+    tmp = SOURCES_PATH.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, SOURCES_PATH)
+
+
+def should_ignore(name: str) -> bool:
+    if name in EXCLUDE_NAMES:
+        return True
+    return any(fnmatch.fnmatch(name, pat) for pat in EXCLUDE_GLOBS)
+
+
+def copy_tree_filtered(src: Path, dst: Path) -> None:
+    """Copy directory tree excluding junk files while preserving permissions."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src):
+        rel = Path(root).relative_to(src)
+        dirs[:] = [d for d in dirs if not should_ignore(d)]
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            if should_ignore(fname):
+                continue
+            sfile = Path(root) / fname
+            dfile = target_dir / fname
+            if sfile.is_symlink():
+                link_target = os.readlink(sfile)
+                if dfile.exists() or dfile.is_symlink():
+                    dfile.unlink()
+                os.symlink(link_target, dfile)
+            else:
+                shutil.copy2(sfile, dfile)
+
+
+def atomic_replace_dir(src_staged: Path, dest: Path) -> None:
+    """Atomically replace dest directory with src_staged (must be on same fs)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    backup = dest.parent / f".bak-{dest.name}-{os.getpid()}"
+    if backup.exists():
+        shutil.rmtree(backup)
+    had_dest = dest.exists()
+    try:
+        if had_dest:
+            os.rename(dest, backup)
+        os.rename(src_staged, dest)
+    except Exception:
+        if had_dest and backup.exists() and not dest.exists():
+            os.rename(backup, dest)
+        raise
+    else:
+        if backup.exists():
+            shutil.rmtree(backup)
+
+
+def install_from_git(repo: str, subpath: str | None, dest: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="skills-sync-git-") as tmpdir:
+        clone_dir = Path(tmpdir) / "repo"
+        cmd = ["gh", "repo", "clone", repo, str(clone_dir), "--", "--depth", "1"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"gh repo clone {repo} failed: {res.stderr.strip() or res.stdout.strip()}")
+
+        src = clone_dir / subpath if subpath else clone_dir
+        if not src.is_dir():
+            raise RuntimeError(f"Subpath '{subpath}' not found in {repo}")
+
+        stage = dest.parent / f".stage-{dest.name}-{os.getpid()}"
+        if stage.exists():
+            shutil.rmtree(stage)
+        try:
+            copy_tree_filtered(src, stage)
+            atomic_replace_dir(stage, dest)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+
+def install_group_from_git(repo: str, subpath: str | None, category_dir: Path) -> list[str]:
+    updated: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="skills-sync-group-") as tmpdir:
+        clone_dir = Path(tmpdir) / "repo"
+        cmd = ["gh", "repo", "clone", repo, str(clone_dir), "--", "--depth", "1"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"gh repo clone {repo} failed: {res.stderr.strip() or res.stdout.strip()}")
+
+        base = clone_dir / subpath if subpath else clone_dir
+        if not base.is_dir():
+            raise RuntimeError(f"Group subpath '{subpath}' not found in {repo}")
+
+        category_dir.mkdir(parents=True, exist_ok=True)
+        for child in sorted(base.iterdir()):
+            if not child.is_dir() or should_ignore(child.name):
+                continue
+            if not (child / "SKILL.md").is_file():
+                continue
+            dest = category_dir / child.name
+            stage = category_dir / f".stage-{child.name}-{os.getpid()}"
+            if stage.exists():
+                shutil.rmtree(stage)
+            try:
+                copy_tree_filtered(child, stage)
+                atomic_replace_dir(stage, dest)
+                updated.append(child.name)
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+    return updated
+
+
+def install_from_npx_skills(repo: str, skill_name: str, dest: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="skills-sync-npx-") as tmpdir:
+        env = os.environ.copy()
+        env["DO_NOT_TRACK"] = "1"
+        cmd = ["npx", "skills", "add", repo, "--skill", skill_name, "--copy", "-y"]
+        res = subprocess.run(cmd, cwd=tmpdir, env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"npx skills add {repo} --skill {skill_name} failed: "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+
+        tmp_path = Path(tmpdir)
+        candidates = [
+            tmp_path / ".agents" / "skills" / skill_name,
+            tmp_path / ".claude" / "skills" / skill_name,
+        ]
+        src = next((c for c in candidates if c.is_dir() and (c / "SKILL.md").is_file()), None)
+        if src is None:
+            for base in (tmp_path / ".agents" / "skills", tmp_path / ".claude" / "skills"):
+                if base.is_dir():
+                    found = [d for d in base.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()]
+                    if len(found) == 1:
+                        src = found[0]
+                        break
+        if src is None:
+            raise RuntimeError(
+                f"Could not locate installed skill '{skill_name}' in {tmpdir}/.agents/skills/"
+            )
+
+        stage = dest.parent / f".stage-{dest.name}-{os.getpid()}"
+        if stage.exists():
+            shutil.rmtree(stage)
+        try:
+            copy_tree_filtered(src, stage)
+            atomic_replace_dir(stage, dest)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+
+def parse_frontmatter(skill_md: Path) -> tuple[str, str]:
+    """Extract (name, description) from YAML frontmatter without PyYAML."""
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return skill_md.parent.name, ""
+    fm = m.group(1)
+    lines = fm.splitlines()
+    name = skill_md.parent.name
+    desc_parts: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("name:"):
+            val = line.split(":", 1)[1].strip().strip("'\"")
+            if val:
+                name = val
+            i += 1
+        elif line.startswith("description:"):
+            val = line.split(":", 1)[1].strip()
+            if val in (">", ">-", "|", "|-", ""):
+                i += 1
+                while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or lines[i].strip() == ""):
+                    if lines[i].strip():
+                        desc_parts.append(lines[i].strip())
+                    i += 1
+            else:
+                desc_parts.append(val.strip("'\""))
+                i += 1
+        else:
+            i += 1
+    desc = " ".join(desc_parts)
+    desc = re.sub(r"\s+", " ", desc).strip()
+    return name, desc
+
+
+def compact_hint(desc: str, max_len: int = 40) -> str:
+    """Turn a verbose skill description into a crisp short hint."""
+    if not desc:
+        return ""
+    s = desc
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(
+        r"^(?:Use (?:this skill )?(?:when|for|to)\s+|"
+        r"(?:when\s+)?(?:a|the)\s+user\s+(?:asks|wants)\s+to\s+|"
+        r"Build,?\s+(?:debug,?\s+(?:or\s+)?)?(?:review|migrate|maintain|troubleshoot)(?:,?\s+and\s+\w+)?\s+|"
+        r"(?:Build|Implement|Design|Assess|Run|Profile|Audit|Set up|Get|Help|Provides|Compile|Generate|Manage|Operate|Discover|Query|Sign in and sign)\s+(?:and\s+\w+\s+|or\s+\w+\s+)?|"
+        r"(?:Comprehensive|Expert-level|Strategic|Modern|Publication-grade|End-to-end|Default)\s+|"
+        r"Guidance for\s+)",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"^(?:code that uses|a Cloudflare|Cloudflare(?:'s official)?|on the open)\s+", "", s, flags=re.I)
+    for sep in (". ", "; ", " — ", " - ", " When ", " Triggers on", " Use when", ": "):
+        if sep in s:
+            left = s.split(sep, 1)[0].strip()
+            if len(left) >= 10:
+                s = left
+    s = s.rstrip(".,;: ")
+    if len(s) > max_len:
+        cut = s[: max_len - 1].rsplit(" ", 1)[0]
+        s = cut if len(cut) >= 10 else s[: max_len - 1]
+    # Trim dangling stopwords/prepositions
+    stop = {"for", "of", "on", "to", "in", "by", "or", "and", "with", "from", "using", "that", "uses", "a", "an", "the", "any", "as"}
+    words = s.split()
+    while len(words) > 1 and words[-1].lower().rstrip(",;:-(") in stop:
+        words.pop()
+    s = " ".join(words).rstrip(".,;:- (")
+    # Close unbalanced parentheses
+    if s.count("(") > s.count(")"):
+        s = s.rsplit("(", 1)[0].rstrip(".,;:- ")
+    return s
+
+
+def discover_disk_skills(sources: dict) -> dict[str, list[Path]]:
+    """Return ordered dict of category -> sorted list of skill dirs containing SKILL.md."""
+    cat_order = list(sources.get("categories", {}).keys())
+    found: dict[str, list[Path]] = {c: [] for c in cat_order}
+    if SKILLS_LAZY_DIR.is_dir():
+        for cat_dir in sorted(SKILLS_LAZY_DIR.iterdir()):
+            if not cat_dir.is_dir() or cat_dir.name.startswith("."):
+                continue
+            cat = cat_dir.name
+            if cat not in found:
+                found[cat] = []
+            for skill_dir in sorted(cat_dir.iterdir()):
+                if skill_dir.is_dir() and (skill_dir / "SKILL.md").is_file():
+                    found[cat].append(skill_dir)
+    return {k: v for k, v in found.items() if v}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    disk = discover_disk_skills(sources)
+    groups = sources.get("groups", {})
+    group_cats = {g["category"] for g in groups.values()}
+    skills_cfg = sources.get("skills", {})
+
+    total_disk = sum(len(v) for v in disk.values())
+    tracked = 0
+    local = 0
+    unlisted: list[str] = []
+
+    print(f"Skills root: {SKILLS_LAZY_DIR}")
+    print(f"Total skills: {total_disk}\n")
+    for cat, dirs in disk.items():
+        cat_tracked = 0
+        cat_local = 0
+        for d in dirs:
+            if cat in group_cats:
+                cat_tracked += 1
+            elif d.name in skills_cfg:
+                m = skills_cfg[d.name].get("method", "local")
+                if m == "local":
+                    cat_local += 1
+                else:
+                    cat_tracked += 1
+            else:
+                cat_local += 1
+                unlisted.append(f"{cat}/{d.name}")
+        tracked += cat_tracked
+        local += cat_local
+        label = sources.get("categories", {}).get(cat, cat)
+        print(f"  {cat:12s} {len(dirs):2d} skills ({cat_tracked:2d} tracked, {cat_local:2d} local)  - {label}")
+
+    print(f"\nSummary: {total_disk} total | {tracked} tracked | {local} local")
+    if unlisted:
+        print(f"Warning: {len(unlisted)} skill(s) on disk missing from skills-sources.json: {', '.join(unlisted)}")
+
+    missing_disk = []
+    for name, cfg in skills_cfg.items():
+        p = SKILLS_LAZY_DIR / cfg["category"] / name / "SKILL.md"
+        if not p.is_file():
+            missing_disk.append(f"{cfg['category']}/{name}")
+    if missing_disk:
+        print(f"Warning: {len(missing_disk)} manifest entry(s) missing on disk: {', '.join(missing_disk)}")
+
+    print("\nSymlinks (~/.local/bin):")
+    symlinks = sources.get("symlinks", {})
+    all_ok = True
+    for bin_name, rel_target in symlinks.items():
+        link_path = LOCAL_BIN / bin_name
+        expected = (REPO_ROOT / rel_target).resolve()
+        if not link_path.is_symlink():
+            print(f"  MISSING  {link_path} -> {expected}")
+            all_ok = False
+        else:
+            actual = link_path.resolve()
+            if actual != expected:
+                print(f"  MISMATCH {link_path} -> {actual} (expected {expected})")
+                all_ok = False
+            elif not expected.exists():
+                print(f"  BROKEN   {link_path} -> {expected} (target missing)")
+                all_ok = False
+            elif not os.access(expected, os.X_OK):
+                print(f"  NOEXEC   {link_path} -> {expected} (not executable)")
+                all_ok = False
+            else:
+                print(f"  OK       {link_path} -> {rel_target}")
+
+    return 0 if all_ok and not unlisted and not missing_disk else 1
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    disk = discover_disk_skills(sources)
+    total = sum(len(v) for v in disk.values())
+
+    # Concise description (~300-350 chars) with accurate total count & domain triggers
+    desc = (
+        f"Lazy catalog ({total} skills). Read for: "
+        "Cloudflare (cf, wrangler, workers, R2, D1, DO, Turnstile, web-perf), "
+        "gcloud, OCI, GitHub (gh), GSC/SEO, impeccable UI, "
+        "CAD/EDA (FreeCAD, build123d, PartCAD, Blender, KiCad, LibreCAD, WireViz), "
+        "Sim/Docs (MuJoCo, CalculiX, Gmsh, PyVista, Typst, WeasyPrint), "
+        "computer-use, KeePassXC, AITU, eGov.kz, zakup.kz, skill-optimizer."
+    )
+    wrapped_desc = "\n".join(textwrap.wrap(desc, width=78, initial_indent="  ", subsequent_indent="  "))
+
+    lines = [
+        "---",
+        "name: lazy-skills",
+        "description: >-",
+        wrapped_desc,
+        "---",
+        "",
+        "Lazy Skills",
+        "",
+        f"Read {SKILLS_LAZY_DIR}/<category>/<skill>/SKILL.md before proceeding.",
+        "Generated by 'skills-sync index'; do not hand-edit.",
+        "",
+    ]
+
+    for cat, dirs in disk.items():
+        entries: list[str] = []
+        for d in dirs:
+            _, raw_desc = parse_frontmatter(d / "SKILL.md")
+            hint = compact_hint(raw_desc, max_len=28 if cat == "cloudflare" else 36)
+            if hint:
+                entries.append(f"'{d.name}' ({hint})")
+            else:
+                entries.append(f"'{d.name}'")
+        lines.append(f"{cat}/: " + ", ".join(entries))
+        lines.append("")
+
+    content = "\n".join(lines).rstrip() + "\n"
+    INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX_PATH.with_suffix(".md.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, INDEX_PATH)
+    print(f"Regenerated {INDEX_PATH} ({total} skills, {len(content)} chars)")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    groups = sources.get("groups", {})
+    skills_cfg = sources.get("skills", {})
+    categories = set(sources.get("categories", {}).keys())
+
+    if not args.all and not args.targets:
+        print("Error: specify target skill/category names or --all", file=sys.stderr)
+        return 2
+
+    selected_groups: list[str] = []
+    selected_skills: list[str] = []
+
+    if args.all:
+        selected_groups = list(groups.keys())
+        selected_skills = [n for n, c in skills_cfg.items() if c.get("method") != "local"]
+    else:
+        for t in args.targets:
+            if t in groups:
+                if t not in selected_groups:
+                    selected_groups.append(t)
+            elif t in skills_cfg:
+                if t not in selected_skills:
+                    selected_skills.append(t)
+            elif t in categories:
+                for gname, gcfg in groups.items():
+                    if gcfg["category"] == t and gname not in selected_groups:
+                        selected_groups.append(gname)
+                for sname, scfg in skills_cfg.items():
+                    if scfg["category"] == t and scfg.get("method") != "local":
+                        if sname not in selected_skills:
+                            selected_skills.append(sname)
+            else:
+                print(f"Error: unknown skill, group, or category '{t}'", file=sys.stderr)
+                return 2
+
+    if not selected_groups and not selected_skills:
+        print("Nothing to update (selected targets are local-only).")
+        return 0
+
+    failures = 0
+    changed = 0
+
+    for gname in selected_groups:
+        gcfg = groups[gname]
+        cat_dir = SKILLS_LAZY_DIR / gcfg["category"]
+        if args.dry_run:
+            print(f"[dry-run] group '{gname}': git {gcfg['repo']} ({gcfg.get('subpath', '.')}) -> {cat_dir}/")
+            continue
+        print(f"Updating group '{gname}' from {gcfg['repo']}...")
+        try:
+            synced = install_group_from_git(gcfg["repo"], gcfg.get("subpath"), cat_dir)
+            print(f"  OK: synced {len(synced)} skills into {gcfg['category']}/")
+            changed += len(synced)
+        except Exception as exc:
+            print(f"  FAIL group '{gname}': {exc}", file=sys.stderr)
+            failures += 1
+
+    for sname in selected_skills:
+        scfg = skills_cfg[sname]
+        method = scfg.get("method", "local")
+        if method == "local":
+            print(f"Skipping local skill '{sname}'")
+            continue
+        dest = SKILLS_LAZY_DIR / scfg["category"] / sname
+        if scfg.get("target_subpath"):
+            dest = dest / scfg["target_subpath"]
+        repo = scfg["repo"]
+        if args.dry_run:
+            extra = scfg.get("skill") or scfg.get("subpath") or "."
+            print(f"[dry-run] {scfg['category']}/{sname}: {method} {repo} ({extra}) -> {dest}")
+            continue
+        print(f"Updating {scfg['category']}/{sname} ({method} {repo})...")
+        try:
+            if method == "npx-skills":
+                install_from_npx_skills(repo, scfg.get("skill", sname), dest)
+            elif method == "git":
+                install_from_git(repo, scfg.get("subpath"), dest)
+            else:
+                raise RuntimeError(f"Unsupported method '{method}'")
+            print(f"  OK: {dest}")
+            changed += 1
+        except Exception as exc:
+            print(f"  FAIL {sname}: {exc}", file=sys.stderr)
+            failures += 1
+
+    if not args.dry_run and changed > 0:
+        cmd_index(argparse.Namespace())
+
+    return 1 if failures else 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    categories = sources.get("categories", {})
+    if args.category not in categories:
+        print(
+            f"Error: unknown category '{args.category}'. Valid: {', '.join(categories.keys())}",
+            file=sys.stderr,
+        )
+        return 2
+
+    method = args.method or ("npx-skills" if args.skill else "git")
+    if args.name:
+        local_name = args.name
+    elif args.skill:
+        local_name = args.skill
+    elif args.subpath:
+        local_name = Path(args.subpath).name
+    else:
+        local_name = args.repo.rstrip("/").split("/")[-1]
+
+    dest = SKILLS_LAZY_DIR / args.category / local_name
+    print(f"Installing {args.category}/{local_name} via {method} from {args.repo}...")
+    try:
+        if method == "npx-skills":
+            skill_arg = args.skill or local_name
+            install_from_npx_skills(args.repo, skill_arg, dest)
+            entry = {
+                "category": args.category,
+                "method": "npx-skills",
+                "repo": args.repo,
+                "skill": skill_arg,
+            }
+        elif method == "git":
+            install_from_git(args.repo, args.subpath, dest)
+            entry = {
+                "category": args.category,
+                "method": "git",
+                "repo": args.repo,
+            }
+            if args.subpath:
+                entry["subpath"] = args.subpath
+        else:
+            print(f"Error: unsupported method '{method}'", file=sys.stderr)
+            return 2
+    except Exception as exc:
+        print(f"Install failed: {exc}", file=sys.stderr)
+        return 1
+
+    sources.setdefault("skills", {})[local_name] = entry
+    save_sources(sources)
+    print(f"Recorded '{local_name}' in {SOURCES_PATH}")
+    cmd_index(argparse.Namespace())
+    return 0
+
+
+def resolve_skill(disk: dict[str, list[Path]], spec: str) -> tuple[str | None, Path | None, str | None]:
+    """Resolve '<skill>' or '<cat>/<skill>' to (category, skill_dir, error_msg)."""
+    if "/" in spec:
+        cat, name = spec.split("/", 1)
+        for d in disk.get(cat, []):
+            if d.name == name:
+                return cat, d, None
+        return None, None, f"skill '{spec}' not found under {SKILLS_LAZY_DIR}"
+
+    matches = [(cat, d) for cat, dirs in disk.items() for d in dirs if d.name == spec]
+    if not matches:
+        return None, None, f"skill '{spec}' not found under {SKILLS_LAZY_DIR}"
+    if len(matches) > 1:
+        opts = ", ".join(f"{c}/{d.name}" for c, d in matches)
+        return None, None, f"ambiguous skill '{spec}' ({opts}); specify '<category>/<skill>'"
+    return matches[0][0], matches[0][1], None
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    disk = discover_disk_skills(sources)
+    skills_cfg = sources.get("skills", {})
+    group_repos = {g["category"]: g.get("repo", "") for g in sources.get("groups", {}).values()}
+
+    tokens = [t.lower() for t in " ".join(args.query).split() if t.strip()]
+    if not tokens:
+        print("Error: empty search query", file=sys.stderr)
+        return 2
+
+    matches: list[tuple[str, str, Path, str]] = []
+    for cat, dirs in disk.items():
+        for d in dirs:
+            skill_md = d / "SKILL.md"
+            fm_name, desc = parse_frontmatter(skill_md)
+            repo = skills_cfg.get(d.name, {}).get("repo", "") or group_repos.get(cat, "")
+            haystack = " ".join((d.name, fm_name, cat, desc, repo, str(skill_md))).lower()
+            if all(tok in haystack for tok in tokens):
+                matches.append((cat, d.name, skill_md, desc))
+
+    if not matches:
+        print(f"No skills matching '{' '.join(args.query)}'.")
+        return 1
+
+    for cat, name, skill_md, desc in matches:
+        short = desc if len(desc) <= 90 else desc[:87].rsplit(" ", 1)[0] + "..."
+        print(f"{cat}/{name}  {skill_md}")
+        if short:
+            print(f"  {short}")
+    return 0
+
+
+def cmd_move(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    categories = sources.get("categories", {})
+    new_cat = args.new_category
+    if new_cat not in categories:
+        print(
+            f"Error: unknown category '{new_cat}'. Valid: {', '.join(categories.keys())}",
+            file=sys.stderr,
+        )
+        return 2
+
+    disk = discover_disk_skills(sources)
+    old_cat, src_dir, err = resolve_skill(disk, args.skill)
+    if err or old_cat is None or src_dir is None:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
+
+    skill_name = src_dir.name
+    if old_cat == new_cat:
+        print(f"'{old_cat}/{skill_name}' is already in '{new_cat}'.")
+        return 0
+
+    dst_dir = SKILLS_LAZY_DIR / new_cat / skill_name
+    if dst_dir.exists():
+        print(f"Error: destination already exists: {dst_dir}", file=sys.stderr)
+        return 1
+
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src_dir), str(dst_dir))
+    print(f"Moved {old_cat}/{skill_name} -> {new_cat}/{skill_name}")
+
+    skills_cfg = sources.get("skills", {})
+    if skill_name in skills_cfg:
+        skills_cfg[skill_name]["category"] = new_cat
+
+    old_prefix = f"skills-lazy/{old_cat}/{skill_name}/"
+    new_prefix = f"skills-lazy/{new_cat}/{skill_name}/"
+    symlinks = sources.get("symlinks", {})
+    for bin_name, rel_target in list(symlinks.items()):
+        if rel_target.startswith(old_prefix) or rel_target == old_prefix.rstrip("/"):
+            updated_rel = new_prefix + rel_target[len(old_prefix):] if rel_target.startswith(old_prefix) else new_prefix.rstrip("/")
+            symlinks[bin_name] = updated_rel
+            link_path = LOCAL_BIN / bin_name
+            new_target = (REPO_ROOT / updated_rel).resolve()
+            if link_path.is_symlink() or not link_path.exists():
+                LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+                if link_path.is_symlink():
+                    link_path.unlink()
+                os.symlink(new_target, link_path)
+                print(f"Updated symlink {link_path} -> {updated_rel}")
+
+    save_sources(sources)
+    cmd_index(argparse.Namespace())
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    sources = load_sources()
+    disk = discover_disk_skills(sources)
+    skills_cfg = sources.get("skills", {})
+
+    cat, src_dir, err = resolve_skill(disk, args.skill)
+    skill_name = args.skill.split("/", 1)[1] if "/" in args.skill else args.skill
+    in_manifest = skill_name in skills_cfg
+
+    if src_dir is None and not in_manifest:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
+
+    target_label = f"{cat}/{skill_name}" if cat else f"{skills_cfg[skill_name]['category']}/{skill_name}"
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(f"Error: pass --yes to remove '{target_label}' non-interactively.", file=sys.stderr)
+            return 2
+        ans = input(f"Remove '{target_label}'? [y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+
+    if src_dir is not None and src_dir.exists():
+        shutil.rmtree(src_dir)
+        print(f"Removed directory {src_dir}")
+
+    if in_manifest:
+        old_cat = cat or skills_cfg[skill_name]["category"]
+        del skills_cfg[skill_name]
+    else:
+        old_cat = cat
+
+    if old_cat:
+        prefix = f"skills-lazy/{old_cat}/{skill_name}/"
+        symlinks = sources.get("symlinks", {})
+        for bin_name, rel_target in list(symlinks.items()):
+            if rel_target.startswith(prefix) or rel_target == prefix.rstrip("/"):
+                del symlinks[bin_name]
+                link_path = LOCAL_BIN / bin_name
+                if link_path.is_symlink():
+                    link_path.unlink()
+                    print(f"Removed symlink {link_path}")
+
+    save_sources(sources)
+    print(f"Removed '{target_label}' from {SOURCES_PATH}")
+    cmd_index(argparse.Namespace())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skills-sync",
+        description="Sync, add, move, remove, search, inspect, and index skills-lazy/.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show skill counts by category and validate symlinks.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_update = sub.add_parser("update", help="Update specific skills, categories, groups, or --all.")
+    p_update.add_argument("targets", nargs="*", help="Skill name(s), group name(s), or category name(s).")
+    p_update.add_argument("--all", action="store_true", help="Update all tracked skills and groups.")
+    p_update.add_argument("--dry-run", action="store_true", help="Preview updates without modifying files.")
+    p_update.set_defaults(func=cmd_update)
+
+    p_add = sub.add_parser("add", help="Install a skill from GitHub and register it in skills-sources.json.")
+    p_add.add_argument("repo", help="GitHub repository (owner/repo).")
+    p_add.add_argument("--category", required=True, help="Target category folder under skills-lazy/.")
+    p_add.add_argument("--skill", help="Upstream skill name (for npx-skills).")
+    p_add.add_argument("--name", help="Local skill folder name (defaults to --skill, subpath basename, or repo name).")
+    p_add.add_argument("--method", choices=("npx-skills", "git"), help="Install method (auto-detected if omitted).")
+    p_add.add_argument("--subpath", help="Subdirectory inside repo (for git method).")
+    p_add.set_defaults(func=cmd_add)
+
+    p_find = sub.add_parser("find", help="Search skills by name, category, description, repo, or path.")
+    p_find.add_argument("query", nargs="+", help="Case-insensitive search term(s).")
+    p_find.set_defaults(func=cmd_find)
+
+    p_move = sub.add_parser("move", help="Move a skill to another category, update manifest/symlinks, and re-index.")
+    p_move.add_argument("skill", help="Skill name or '<category>/<skill>'.")
+    p_move.add_argument("new_category", help="Destination category under skills-lazy/.")
+    p_move.set_defaults(func=cmd_move)
+
+    p_remove = sub.add_parser("remove", help="Remove a skill from disk and skills-sources.json, then re-index.")
+    p_remove.add_argument("skill", help="Skill name or '<category>/<skill>'.")
+    p_remove.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
+    p_remove.set_defaults(func=cmd_remove)
+
+    p_index = sub.add_parser("index", help="Regenerate skills/lazy-skills/SKILL.md from skills-lazy/.")
+    p_index.set_defaults(func=cmd_index)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

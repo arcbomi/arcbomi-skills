@@ -1,0 +1,187 @@
+{
+  "categories": {
+    "cloudflare": "Cloudflare (cf, wrangler, workers, Pages, R2, D1, KV, DO, Turnstile, web-perf)",
+    "cloud": "Cloud (GCP/gcloud, Oracle OCI)",
+    "github": "GitHub (gh, PRs, CI, API)",
+    "web-seo": "Web/SEO/UI (GSC, impeccable)",
+    "cad-eda": "CAD/EDA/3D (FreeCAD, build123d, PartCAD, Blender, KiCad, LibreCAD, WireViz)",
+    "sim-docs": "Simulation/FEA & Docs (MuJoCo, CalculiX, Gmsh, PyVista, Typst, WeasyPrint)",
+    "desktop-sec": "Desktop & Security (Linux computer-use, KeePassXC)",
+    "kz-edu": "KZ & Edu (AITU labs, eGov.kz, zakup.kz)",
+    "meta": "Meta (skill optimization)"
+  },
+  "groups": {
+    "cloudflare": {
+      "repo": "cloudflare/skills",
+      "category": "cloudflare",
+      "method": "git",
+      "subpath": "skills"
+    }
+  },
+  "symlinks": {
+    "egov-login": "skills-lazy/kz-edu/egov-kz/scripts/egov-login",
+    "zakup": "skills-lazy/kz-edu/zakup-kz/scripts/zakup",
+    "zakup-goszakup": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-goszakup",
+    "zakup-samruk": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-samruk",
+    "zakup-eurasiantech": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-eurasiantech",
+    "tenders": "skills-lazy/kz-edu/zakup-kz/scripts/tenders",
+    "skills-sync": "scripts/skills-sync"
+  },
+  "skills": {
+    "gcloud": {
+      "category": "cloud",
+      "method": "local"
+    },
+    "mastering-gcloud-commands": {
+      "category": "cloud",
+      "method": "local"
+    },
+    "oci": {
+      "category": "cloud",
+      "method": "npx-skills",
+      "repo": "oracle/skills",
+      "skill": "oci"
+    },
+    "oci-administrator": {
+      "category": "cloud",
+      "method": "local"
+    },
+    "oci-cost": {
+      "category": "cloud",
+      "method": "local"
+    },
+    "oci-networking-compute": {
+      "category": "cloud",
+      "method": "local"
+    },
+    "gh-address-comments": {
+      "category": "github",
+      "method": "npx-skills",
+      "repo": "openai/skills",
+      "skill": "gh-address-comments"
+    },
+    "gh-cli": {
+      "category": "github",
+      "method": "npx-skills",
+      "repo": "yamcodes/arkenv",
+      "skill": "gh-cli"
+    },
+    "gh-fix-ci": {
+      "category": "github",
+      "method": "npx-skills",
+      "repo": "openai/skills",
+      "skill": "gh-fix-ci"
+    },
+    "github-ops": {
+      "category": "github",
+      "method": "npx-skills",
+      "repo": "affaan-m/ecc",
+      "skill": "github-ops"
+    },
+    "gsc-analyzer": {
+      "category": "web-seo",
+      "method": "local"
+    },
+    "gsc-cli": {
+      "category": "web-seo",
+      "method": "git",
+      "repo": "KLIXPERT-io/gsc-cli",
+      "subpath": "skills/gsc-cli"
+    },
+    "impeccable": {
+      "category": "web-seo",
+      "method": "local"
+    },
+    "blender": {
+      "category": "cad-eda",
+      "method": "git",
+      "repo": "arjun988/blender-skills",
+      "subpath": ".claude/skills",
+      "target_subpath": "skills"
+    },
+    "build123d": {
+      "category": "cad-eda",
+      "method": "git",
+      "repo": "rawwerks/VibeCAD",
+      "subpath": "plugins/build123d/skills/build123d"
+    },
+    "freecad": {
+      "category": "cad-eda",
+      "method": "local"
+    },
+    "kicad": {
+      "category": "cad-eda",
+      "method": "local"
+    },
+    "librecad": {
+      "category": "cad-eda",
+      "method": "local"
+    },
+    "partcad": {
+      "category": "cad-eda",
+      "method": "local"
+    },
+    "wireviz": {
+      "category": "cad-eda",
+      "method": "local"
+    },
+    "calculix": {
+      "category": "sim-docs",
+      "method": "local"
+    },
+    "gmsh": {
+      "category": "sim-docs",
+      "method": "local"
+    },
+    "mujoco": {
+      "category": "sim-docs",
+      "method": "local"
+    },
+    "pyvista": {
+      "category": "sim-docs",
+      "method": "git",
+      "repo": "Soljourner/claude-engineering-skills",
+      "subpath": "skills/packages/pyvista-visualization"
+    },
+    "typst": {
+      "category": "sim-docs",
+      "method": "git",
+      "repo": "lucifer1004/claude-skill-typst",
+      "subpath": "skills/typst"
+    },
+    "weasyprint": {
+      "category": "sim-docs",
+      "method": "git",
+      "repo": "slapash/weasyprint-pdf-skill"
+    },
+    "computer-use-linux": {
+      "category": "desktop-sec",
+      "method": "git",
+      "repo": "agent-sh/computer-use-linux",
+      "subpath": "skills/computer-use-linux"
+    },
+    "keepassxc": {
+      "category": "desktop-sec",
+      "method": "local"
+    },
+    "aitu-lab": {
+      "category": "kz-edu",
+      "method": "git",
+      "repo": "arcbomi/aitu-lab"
+    },
+    "egov-kz": {
+      "category": "kz-edu",
+      "method": "git",
+      "repo": "arcbomi/egov-kz"
+    },
+    "zakup-kz": {
+      "category": "kz-edu",
+      "method": "git",
+      "repo": "arcbomi/zakup-kz"
+    },
+    "skill-optimizer": {
+      "category": "meta",
+      "method": "local"
+    }
+  }
+}
