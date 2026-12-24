@@ -10,9 +10,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from platforms.erg import cli as erg_cli  # noqa: E402
 from platforms.eurasiantech import cli as eurasiantech_cli  # noqa: E402
 from platforms.goszakup import cli as goszakup_cli  # noqa: E402
+from platforms.mitwork import cli as mitwork_cli  # noqa: E402
 from platforms.samruk import cli as samruk_cli  # noqa: E402
+from platforms.tizilim import cli as tizilim_cli  # noqa: E402
 from zakup_core.errors import (  # noqa: E402
     CliUsageError,
     WorkspaceConfigError,
@@ -35,6 +38,9 @@ PLATFORM_CLI = {
     "goszakup": goszakup_cli.main,
     "samruk": samruk_cli.main,
     "eurasiantech": eurasiantech_cli.main,
+    "tizilim": tizilim_cli.main,
+    "mitwork": mitwork_cli.main,
+    "erg": erg_cli.main,
 }
 
 
@@ -54,10 +60,12 @@ def build_parser():
 
     discover = commands.add_parser("discover", parents=[common], help="search a platform and save candidates in 1_selecting/")
     discover.add_argument("--platform", "--source", dest="platform", default=None,
-                          help="platform override: goszakup (gov), samruk (sk), eurasiantech (et)")
+                          help="platform override: goszakup (gov), samruk (sk), eurasiantech (et), tizilim (tz), mitwork (mw), erg")
     discover.add_argument("--keyword", action="append", default=[], help="override workspace keywords (repeatable)")
     discover.add_argument("--keywords", "--profile", dest="keyword_sets", action="append", default=[],
                           help="keyword set name: keywords/NAME.yaml (or legacy profiles/NAME.txt)")
+    discover.add_argument("--group", dest="keyword_groups", action="append", default=[],
+                          help="keyword group name: keywords/groups/NAME.yaml")
     discover.add_argument("--radar", action="store_true", help="Samruk-Kazyna radar mode (any status, saves nothing)")
     discover.add_argument("--announcement", action="append", type=int, help="Samruk radar: direct announcement IDs")
     discover.add_argument("--status", help="Samruk radar: official advert status code")
@@ -92,6 +100,7 @@ def build_parser():
     scan = commands.add_parser("scan-docs", parents=[common], help="scan lot docs against keyword set tech_doc_terms")
     scan.add_argument("path", type=Path)
     scan.add_argument("--keywords", dest="keyword_sets", action="append", default=[])
+    scan.add_argument("--group", dest="keyword_groups", action="append", default=[])
 
     return parser
 
@@ -123,6 +132,8 @@ def _delegate_discover(args, root):
         cmd_args.extend(["--keyword", kw])
     for ks in args.keyword_sets:
         cmd_args.extend(["--keywords", ks])
+    for grp in args.keyword_groups:
+        cmd_args.extend(["--group", grp])
     if platform == "samruk":
         cmd_args.extend(["--jobs", str(args.jobs)])
         if args.radar:
@@ -190,7 +201,12 @@ def main(argv=None):
                 print(dest)
             return 0
         if args.command == "scan-docs":
-            report = scan_docs(args.path, args.keyword_sets or None, workspace=root)
+            report = scan_docs(
+                args.path,
+                args.keyword_sets or None,
+                keyword_groups=args.keyword_groups or None,
+                workspace=root,
+            )
             if want_json:
                 print(json.dumps(report, ensure_ascii=False))
             else:

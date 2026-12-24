@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin platform-first dispatcher for zakup-kz (goszakup, samruk, eurasiantech)."""
+"""Thin platform-first dispatcher for zakup-kz (goszakup, samruk, eurasiantech, tizilim, mitwork, erg)."""
 
 import argparse
 import json
@@ -10,11 +10,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from platforms.erg import cli as erg_cli  # noqa: E402
 from platforms.eurasiantech import cli as eurasiantech_cli  # noqa: E402
 from platforms.goszakup import cli as goszakup_cli  # noqa: E402
+from platforms.mitwork import cli as mitwork_cli  # noqa: E402
 from platforms.samruk import cli as samruk_cli  # noqa: E402
+from platforms.tizilim import cli as tizilim_cli  # noqa: E402
 from zakup_core.errors import (  # noqa: E402
     CliUsageError,
+    KeywordSetNotFoundError,
     WorkspaceConfigError,
     ZakupArgumentParser,
     ZakupError,
@@ -24,9 +28,12 @@ from zakup_core.keywords import (  # noqa: E402
     format_learn_report,
     format_scan_docs_report,
     learn_keywords,
+    list_keyword_groups,
     list_keyword_sets,
+    load_keyword_group,
     load_keyword_set,
     scan_docs,
+    validate_keyword_group,
     validate_keyword_set,
 )
 from zakup_core.workspace import PLATFORM_ALIASES, resolve_workspace  # noqa: E402
@@ -35,6 +42,9 @@ PLATFORM_DISPATCH = {
     "goszakup": goszakup_cli.main,
     "samruk": samruk_cli.main,
     "eurasiantech": eurasiantech_cli.main,
+    "tizilim": tizilim_cli.main,
+    "mitwork": mitwork_cli.main,
+    "erg": erg_cli.main,
 }
 
 LEGACY_COMMANDS = {
@@ -61,14 +71,14 @@ def _extract_legacy_platform(args):
                 raise CliUsageError("Missing value for --platform")
             raw = args[idx + 1].strip().lower()
             if raw not in PLATFORM_ALIASES:
-                raise CliUsageError("expected 'gov', 'samruk', or 'eurasiantech'")
+                raise CliUsageError("expected 'gov', 'samruk', 'eurasiantech', 'tizilim', 'mitwork', or 'erg'")
             platform = PLATFORM_ALIASES[raw]
             idx += 2
             continue
         if token.startswith("--platform="):
             raw = token.split("=", 1)[1].strip().lower()
             if raw not in PLATFORM_ALIASES:
-                raise CliUsageError("expected 'gov', 'samruk', or 'eurasiantech'")
+                raise CliUsageError("expected 'gov', 'samruk', 'eurasiantech', 'tizilim', 'mitwork', or 'erg'")
             platform = PLATFORM_ALIASES[raw]
             idx += 1
             continue
@@ -77,21 +87,45 @@ def _extract_legacy_platform(args):
     return platform, cleaned
 
 
+def _print_keyword_group(grp):
+    print(f"ID: {grp.id} (group)")
+    print(f"Name: {grp.name}")
+    if grp.bin:
+        print(f"BIN: {grp.bin}")
+    print(f"Platforms: {', '.join(grp.platforms) or 'any'}")
+    print(f"Keyword sets: {', '.join(grp.keyword_sets) or '—'}")
+    if grp.filters:
+        print(f"Filters: {json.dumps(grp.filters, ensure_ascii=False)}")
+    if grp.notes:
+        print(f"Notes: {grp.notes}")
+    if grp.source_path:
+        print(f"Source: {grp.source_path}")
+
+
 def _run_keywords_cmd(argv, want_json):
-    parser = ZakupArgumentParser(prog="zakup keywords", description="Manage workspace keyword sets (keywords/*.yaml).")
+    parser = ZakupArgumentParser(
+        prog="zakup keywords",
+        description="Manage workspace keyword sets (keywords/*.yaml) and groups (keywords/groups/*.yaml).",
+    )
     sub = parser.add_subparsers(dest="action", required=True)
 
-    p_list = sub.add_parser("list", help="list available keyword sets")
+    p_list = sub.add_parser("list", help="list available keyword sets (and groups summary)")
     p_list.add_argument("--workspace", type=Path, default=None)
     p_list.add_argument("--json", dest="json_output", action="store_true")
 
-    p_show = sub.add_parser("show", help="show a keyword set definition")
-    p_show.add_argument("name", help="keyword set name or path")
+    p_groups = sub.add_parser("groups", help="list available keyword groups (keywords/groups/*.yaml)")
+    p_groups.add_argument("--workspace", type=Path, default=None)
+    p_groups.add_argument("--json", dest="json_output", action="store_true")
+
+    p_show = sub.add_parser("show", help="show a keyword set or group definition")
+    p_show.add_argument("name", help="keyword set or group name/path")
+    p_show.add_argument("--group", dest="is_group", action="store_true", help="look up in keywords/groups/")
     p_show.add_argument("--workspace", type=Path, default=None)
     p_show.add_argument("--json", dest="json_output", action="store_true")
 
-    p_val = sub.add_parser("validate", help="validate one or all keyword sets")
-    p_val.add_argument("name", nargs="?", default=None, help="optional keyword set name")
+    p_val = sub.add_parser("validate", help="validate keyword sets and groups")
+    p_val.add_argument("name", nargs="?", default=None, help="optional keyword set or group name")
+    p_val.add_argument("--group", dest="is_group", action="store_true", help="validate a specific group")
     p_val.add_argument("--workspace", type=Path, default=None)
     p_val.add_argument("--json", dest="json_output", action="store_true")
 
@@ -105,15 +139,52 @@ def _run_keywords_cmd(argv, want_json):
 
     if args.action == "list":
         sets = list_keyword_sets(workspace=workspace)
+        groups = list_keyword_groups(workspace=workspace)
         if as_json:
             print(json.dumps([ks.to_dict() for ks in sets], ensure_ascii=False))
         else:
             for ks in sets:
                 print(f"{ks.id}\t{ks.name}\t({len(ks.all_search_terms())} terms)\t{ks.source_path}")
+            if groups:
+                print("\nGroups:")
+                for grp in groups:
+                    bin_part = f" [BIN {grp.bin}]" if grp.bin else ""
+                    print(f"{grp.id}\t{grp.name}{bin_part}\t({', '.join(grp.keyword_sets)})\t{grp.source_path}")
+        return 0
+
+    if args.action == "groups":
+        groups = list_keyword_groups(workspace=workspace)
+        if as_json:
+            print(json.dumps([grp.to_dict() for grp in groups], ensure_ascii=False))
+        else:
+            for grp in groups:
+                bin_part = f" [BIN {grp.bin}]" if grp.bin else ""
+                print(f"{grp.id}\t{grp.name}{bin_part}\t({', '.join(grp.keyword_sets)})\t{grp.source_path}")
         return 0
 
     if args.action == "show":
-        ks = load_keyword_set(args.name, workspace=workspace)
+        if args.is_group:
+            grp = load_keyword_group(args.name, workspace=workspace)
+            if as_json:
+                print(json.dumps(grp.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                _print_keyword_group(grp)
+            return 0
+        try:
+            ks = load_keyword_set(args.name, workspace=workspace)
+        except KeywordSetNotFoundError:
+            try:
+                grp = load_keyword_group(args.name, workspace=workspace)
+            except KeywordSetNotFoundError:
+                raise KeywordSetNotFoundError(
+                    f"Keyword set or group not found: {args.name!r}",
+                    hint="Create keywords/<name>.yaml or keywords/groups/<name>.yaml in the workspace root.",
+                )
+            if as_json:
+                print(json.dumps(grp.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                _print_keyword_group(grp)
+            return 0
         if as_json:
             print(json.dumps(ks.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -131,22 +202,78 @@ def _run_keywords_cmd(argv, want_json):
         return 0
 
     if args.action == "validate":
-        targets = [load_keyword_set(args.name, workspace=workspace)] if args.name else list_keyword_sets(workspace=workspace)
         report = []
         has_errors = False
-        for ks in targets:
-            issues = validate_keyword_set(ks)
-            if issues:
-                has_errors = True
-            report.append({"id": ks.id, "source_path": ks.source_path, "valid": not issues, "issues": issues})
+        if args.name:
+            if args.is_group:
+                grp = load_keyword_group(args.name, workspace=workspace)
+                issues = validate_keyword_group(grp, workspace=workspace)
+                if issues:
+                    has_errors = True
+                report.append({
+                    "id": grp.id,
+                    "kind": "group",
+                    "source_path": grp.source_path,
+                    "valid": not issues,
+                    "issues": issues,
+                })
+            else:
+                try:
+                    ks = load_keyword_set(args.name, workspace=workspace)
+                    issues = validate_keyword_set(ks)
+                    if issues:
+                        has_errors = True
+                    report.append({
+                        "id": ks.id,
+                        "kind": "set",
+                        "source_path": ks.source_path,
+                        "valid": not issues,
+                        "issues": issues,
+                    })
+                except KeywordSetNotFoundError:
+                    grp = load_keyword_group(args.name, workspace=workspace)
+                    issues = validate_keyword_group(grp, workspace=workspace)
+                    if issues:
+                        has_errors = True
+                    report.append({
+                        "id": grp.id,
+                        "kind": "group",
+                        "source_path": grp.source_path,
+                        "valid": not issues,
+                        "issues": issues,
+                    })
+        else:
+            for ks in list_keyword_sets(workspace=workspace):
+                issues = validate_keyword_set(ks)
+                if issues:
+                    has_errors = True
+                report.append({
+                    "id": ks.id,
+                    "kind": "set",
+                    "source_path": ks.source_path,
+                    "valid": not issues,
+                    "issues": issues,
+                })
+            for grp in list_keyword_groups(workspace=workspace):
+                issues = validate_keyword_group(grp, workspace=workspace)
+                if issues:
+                    has_errors = True
+                report.append({
+                    "id": grp.id,
+                    "kind": "group",
+                    "source_path": grp.source_path,
+                    "valid": not issues,
+                    "issues": issues,
+                })
         if as_json:
             print(json.dumps(report, ensure_ascii=False))
         else:
             for item in report:
                 status = "OK" if item["valid"] else f"INVALID ({'; '.join(item['issues'])})"
-                print(f"{item['id']}: {status}")
+                prefix = "[group] " if item["kind"] == "group" else ""
+                print(f"{prefix}{item['id']}: {status}")
         if has_errors:
-            raise WorkspaceConfigError("One or more keyword sets failed validation.")
+            raise WorkspaceConfigError("One or more keyword sets or groups failed validation.")
         return 0
 
     if args.action == "learn":
@@ -163,12 +290,18 @@ def _run_scan_docs_cmd(argv, want_json):
     parser = ZakupArgumentParser(prog="zakup scan-docs", description="Scan lot docs against keyword set tech_doc_terms.")
     parser.add_argument("path", type=Path, help="lot folder, docs/ directory, or document file")
     parser.add_argument("--keywords", dest="keyword_sets", action="append", default=[], help="keyword set name(s)")
+    parser.add_argument("--group", dest="keyword_groups", action="append", default=[], help="keyword group name(s)")
     parser.add_argument("--workspace", type=Path, default=None)
     parser.add_argument("--json", dest="json_output", action="store_true")
     args = parser.parse_args(argv)
     as_json = bool(args.json_output) or want_json
     workspace = resolve_workspace(args.workspace, required=False)
-    report = scan_docs(args.path, args.keyword_sets or None, workspace=workspace)
+    report = scan_docs(
+        args.path,
+        args.keyword_sets or None,
+        keyword_groups=args.keyword_groups or None,
+        workspace=workspace,
+    )
     if as_json:
         print(json.dumps(report, ensure_ascii=False))
     else:
@@ -182,11 +315,14 @@ def _print_help():
         "Platforms (recommended):\n"
         "  goszakup (gov)          Goszakup (zakup.gov.kz) CLI\n"
         "  samruk (sk)             Samruk-Kazyna (zakup.sk.kz) CLI\n"
-        "  eurasiantech (et)       EurasianTech-Tender (eurasiantech-tender.kz) CLI\n\n"
+        "  eurasiantech (et)       EurasianTech-Tender (eurasiantech-tender.kz) CLI\n"
+        "  tizilim (tz, nadloc)    Tizilim / ex-NADLoC (api.tizilim.gov.kz) CLI\n"
+        "  mitwork (mw, eep)       Mitwork / EEP (eep.mitwork.kz) CLI\n"
+        "  erg                     ERG (torgi.erg.kz) CLI\n\n"
         "Cross-platform tools:\n"
-        "  keywords list|show|validate|learn   Manage root keywords/*.yaml sets & learn from history\n"
-        "  scan-docs <path>                    Scan lot docs against tech_doc_terms & key fields\n\n"
-        "Legacy top-level commands (supports --platform gov|samruk|eurasiantech):\n"
+        "  keywords list|groups|show|validate|learn  Manage keywords/*.yaml sets & groups\n"
+        "  scan-docs <path>                          Scan lot docs against tech_doc_terms & key fields\n\n"
+        "Legacy top-level commands (supports --platform gov|samruk|eurasiantech|tizilim|mitwork|erg):\n"
         "  preflight, login, search, find, prune, brief, results, status\n"
     )
 
@@ -234,7 +370,10 @@ def main(argv=None):
 
         raise CliUsageError(
             f"Unknown command or platform: {first!r}",
-            hint="Use `zakup goszakup`, `zakup samruk`, `zakup eurasiantech`, `zakup keywords`, or `zakup scan-docs`.",
+            hint=(
+                "Use `zakup goszakup`, `zakup samruk`, `zakup eurasiantech`, "
+                "`zakup tizilim`, `zakup mitwork`, `zakup erg`, `zakup keywords`, or `zakup scan-docs`."
+            ),
         )
     except ZakupError as err:
         return handle_cli_error(err, as_json=want_json)

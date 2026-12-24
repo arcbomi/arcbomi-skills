@@ -379,6 +379,151 @@ class KeywordsTests(unittest.TestCase):
                 self.assertNotIn(noisy, terms)
             self.assertTrue(any("лицензия" in t or "мчс" in t for t in terms))
 
+    def test_keyword_group_loading_merging_filters_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keywords" / "groups").mkdir(parents=True)
+            (root / "keywords" / "ktp.yaml").write_text(
+                "id: ktp\nname: KTP\ntru_codes:\n  - '271141.300.000024'\n"
+                "search_terms:\n  ru:\n    - БКТП\n  kk:\n    - қосалқы станция\n"
+                "tech_doc_terms:\n  must_any:\n    - БКТП\n  boost:\n    - 10/0,4\n  exclude:\n    - масло трансформаторное\n",
+                encoding="utf-8",
+            )
+            (root / "keywords" / "kso.yaml").write_text(
+                "id: kso\nname: KSO\ntru_codes:\n  - '271232.300.000000'\n"
+                "search_terms:\n  ru:\n    - КСО-292\n"
+                "tech_doc_terms:\n  must_any:\n    - КСО-292\n  boost:\n    - вакуумный выключатель\n",
+                encoding="utf-8",
+            )
+            (root / "keywords" / "groups" / "acme.yaml").write_text(
+                "id: acme\nname: TOO Acme Electric\nbin: '180540000001'\n"
+                "keyword_sets:\n  - ktp\n  - kso\n"
+                "platforms:\n  - goszakup\n  - samruk\n"
+                "filters:\n  min_budget: 5000000\n  regions:\n    - Алматы\n"
+                "notes: Domestic manufacturer group\n",
+                encoding="utf-8",
+            )
+            (root / "keywords" / "groups" / "broken.yaml").write_text(
+                "id: broken\nname: Broken Group\nkeyword_sets:\n  - ktp\n  - nonexistent-set\n",
+                encoding="utf-8",
+            )
+
+            groups = kw_mod.list_keyword_groups(workspace=root)
+            self.assertEqual([g.id for g in groups], ["acme", "broken"])
+
+            acme = kw_mod.load_keyword_group("acme", workspace=root)
+            self.assertEqual(acme.bin, "180540000001")
+            self.assertEqual(kw_mod.validate_keyword_group(acme, workspace=root), [])
+
+            broken_issues = kw_mod.validate_keyword_group("broken", workspace=root)
+            self.assertTrue(any("nonexistent-set" in issue for issue in broken_issues))
+
+            # Missing required fields
+            empty_grp = kw_mod.KeywordGroup(id="", name="", keyword_sets=[], filters={"min_budget": "bad"})
+            empty_issues = kw_mod.validate_keyword_group(empty_grp, workspace=root)
+            self.assertEqual(len(empty_issues), 4)
+
+            # Resolve group merges sets + applies group-level filters
+            terms, sets = kw_mod.resolve_workspace_keywords(root, keyword_groups=["acme"])
+            self.assertEqual([s.id for s in sets], ["ktp", "kso"])
+            self.assertIn("БКТП", terms)
+            self.assertIn("КСО-292", terms)
+            self.assertIn("271141.300.000024", terms)
+            self.assertIn("271232.300.000000", terms)
+
+            lots = [
+                {"id": 1, "budget_kzt": 10000000, "location": "г. Алматы"},
+                {"id": 2, "budget_kzt": 1000000, "location": "г. Алматы"},
+                {"id": 3, "budget_kzt": 10000000, "location": "г. Астана"},
+            ]
+            kept, dropped = kw_mod.apply_keyword_filters(lots, sets)
+            self.assertEqual([l["id"] for l in kept], [1])
+            self.assertEqual(len(dropped), 2)
+
+            # scan_docs with keyword_groups
+            lot_dir = root / "goszakup" / "1_selecting" / "18100001-1_ktp"
+            (lot_dir / "docs").mkdir(parents=True)
+            (lot_dir / "docs" / "spec.txt").write_text(
+                "Поставка БКТП 10/0,4 кВ и ячеек КСО-292 с вакуумным выключателем.\n",
+                encoding="utf-8",
+            )
+            scan_res = kw_mod.scan_docs(lot_dir, keyword_groups=["acme"], workspace=root)
+            self.assertEqual(scan_res["verdict"], "strong_match")
+            self.assertEqual(scan_res["keyword_groups"], ["acme"])
+            self.assertEqual(scan_res["keyword_sets"], ["ktp", "kso"])
+            self.assertEqual(scan_res["matched_must_any"], ["БКТП", "КСО-292"])
+
+    def test_selecting_yaml_precedence_and_selecting_md_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keywords" / "groups").mkdir(parents=True)
+            (root / "keywords" / "ktp.yaml").write_text(
+                "id: ktp\nname: KTP\nsearch_terms:\n  ru:\n    - БКТП\n", encoding="utf-8"
+            )
+            (root / "keywords" / "web.yaml").write_text(
+                "id: web\nname: Web\nsearch_terms:\n  ru:\n    - сайт\n", encoding="utf-8"
+            )
+            (root / "keywords" / "groups" / "power.yaml").write_text(
+                "id: power\nname: Power Co\nkeyword_sets:\n  - ktp\n", encoding="utf-8"
+            )
+
+            gov = root / "goszakup"
+            (gov / "1_selecting").mkdir(parents=True)
+            # Only selecting.md exists -> fallback works (including keyword_groups in frontmatter)
+            (gov / "1_selecting" / "selecting.md").write_text(
+                "---\nkeyword_sets:\n  - web\n---\n# Legacy\n", encoding="utf-8"
+            )
+            terms_md, sets_md = kw_mod.resolve_workspace_keywords(gov, platform="goszakup")
+            self.assertEqual([s.id for s in sets_md], ["web"])
+            self.assertEqual(terms_md, ["сайт"])
+
+            # Add selecting.yaml -> takes precedence over selecting.md
+            (gov / "1_selecting" / "selecting.yaml").write_text(
+                "keyword_groups:\n  - power\nkeyword_sets:\n  - web\nnotes: Pure YAML config\n",
+                encoding="utf-8",
+            )
+            terms_yaml, sets_yaml = kw_mod.resolve_workspace_keywords(gov, platform="goszakup")
+            self.assertEqual([s.id for s in sets_yaml], ["ktp", "web"])
+            self.assertIn("БКТП", terms_yaml)
+            self.assertIn("сайт", terms_yaml)
+
+            # scan_docs auto-resolves keyword_groups from selecting.yaml
+            lot_dir = gov / "1_selecting" / "18100002-1_auto"
+            (lot_dir / "docs").mkdir(parents=True)
+            (lot_dir / "docs" / "spec.txt").write_text("Документ без ключевых слов.\n", encoding="utf-8")
+            report = kw_mod.scan_docs(lot_dir, workspace=gov)
+            self.assertEqual(report["keyword_groups"], ["power"])
+            self.assertEqual(report["keyword_sets"], ["ktp", "web"])
+
+    def test_combining_keywords_and_group_preserves_group_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keywords" / "groups").mkdir(parents=True)
+            (root / "keywords" / "ktp.yaml").write_text(
+                "id: ktp\nname: KTP\nsearch_terms:\n  ru:\n    - БКТП\n", encoding="utf-8"
+            )
+            (root / "keywords" / "groups" / "filtered-co.yaml").write_text(
+                "id: filtered-co\nname: Filtered Co\nkeyword_sets:\n  - ktp\n"
+                "filters:\n  min_budget: 5000000\n  regions:\n    - Алматы\n",
+                encoding="utf-8",
+            )
+            # Pass the same set in BOTH --keywords and --group: group filters must be preserved
+            _, sets = kw_mod.resolve_workspace_keywords(
+                root, keyword_sets=["ktp"], keyword_groups=["filtered-co"]
+            )
+            self.assertEqual([s.id for s in sets], ["ktp"])
+            self.assertEqual(sets[0].filters.get("min_budget"), 5000000)
+            self.assertEqual(sets[0].filters.get("regions"), ["Алматы"])
+
+            lots = [
+                {"id": 1, "budget_kzt": 8000000, "location": "г. Алматы"},
+                {"id": 2, "budget_kzt": 1000000, "location": "г. Алматы"},
+                {"id": 3, "budget_kzt": 8000000, "location": "г. Астана"},
+            ]
+            kept, dropped = kw_mod.apply_keyword_filters(lots, sets)
+            self.assertEqual([l["id"] for l in kept], [1])
+            self.assertEqual(len(dropped), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

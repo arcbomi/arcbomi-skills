@@ -3,19 +3,19 @@ Samruk-Kazyna (zakup.sk.kz) and multi-workspace discovery
 Use the official Samruk portal ('zakup.sk.kz') for state-company buyers (АЖК, КТЖ, QazaqGaz, KEGOC, ПНХЗ, and similar), even when 'zakup.gov.kz' indexes them.
 
 Workspaces and 'zakup-samruk' CLI:
-1. Procurement workspaces are data-only directories holding '1_selecting/selecting.md' (linking root 'keywords/*.yaml' sets via 'keyword_sets: [...]'), and numbered state folders '1_selecting/', '1_giveup/', '2_submitted/', '3_won/', and '3_lost/' (folder-only rule: every lot is a folder; never loose '<ann>.md' files).
+1. Procurement workspaces are data-only directories holding '1_selecting/selecting.yaml' (linking root 'keywords/*.yaml' sets via 'keyword_sets: [...]' and/or 'keywords/groups/*.yaml' via 'keyword_groups: [...]'), and numbered state folders '1_selecting/', '1_giveup/', '2_submitted/', '3_won/', and '3_lost/' (folder-only rule: every lot is a folder; never loose '<ann>.md' files).
 2. Primary CLI: 'zakup-samruk' (or 'zakup samruk ...'; compatibility wrapper 'tenders' also auto-detects Samruk from '--workspace DIR' or cwd).
 3. Core commands:
-   'zakup-samruk find [keywords...] [--keywords SET] [--limit N] [--jobs 1..3] [--match STR] [--no-filters]'
-   'zakup-samruk discover [--workspace DIR] [--keyword K | --keywords SET] [--limit N] [--match STR]'
+   'zakup-samruk find [keywords...] [--keywords SET] [--group GROUP] [--limit N] [--jobs 1..3] [--match STR] [--no-filters]'
+   'zakup-samruk discover [--workspace DIR] [--keyword K | --keywords SET | --group GROUP] [--limit N] [--match STR]'
    'zakup-samruk list [STATE] [--workspace DIR]'
    'zakup-samruk move <ann> <lot> <state> --evidence "..." [--workspace DIR]'
-   'zakup-samruk scan-docs <path> [--keywords SET] [--workspace DIR]'
+   'zakup-samruk scan-docs <path> [--keywords SET] [--group GROUP] [--workspace DIR]'
 4. For a broad multi-portal search, run 'zakup-goszakup find "<kw>" --strict', 'zakup-eurasiantech find "<kw>" --strict', and 'zakup-samruk discover --workspace <samruk_dir> --keyword "<kw>"'.
 
 Keywords and RU+KZ sets:
 'zakup.sk.kz' uses both Russian and Kazakh titles (for example 'релелік қорғау', 'қорғау құрылғысы', 'модульдік ғимарат'), so always include both 'ru' and 'kk' terms in root 'keywords/*.yaml' sets.
-1. Link relevant sets in '1_selecting/selecting.md' ('keyword_sets: [...]') or pass '--keywords <name>' (legacy '--profile <name>' is also supported).
+1. Link relevant sets or groups in '1_selecting/selecting.yaml' ('keyword_sets: [...]', 'keyword_groups: [...]') or pass '--keywords <name>' / '--group <group>' (legacy '--profile <name>' is also supported).
 2. Run gov and Samruk workspaces in parallel when checking the same keyword set.
 
 Radar, early announcements, and known IDs:
@@ -26,12 +26,12 @@ Radar, early announcements, and known IDs:
 5. Explicit keywords and '--keywords' sets search lots without 'w=true' ('w=true' restricts to WORKS and hides GOODS).
 
 Technical specs, TRU codes, and lot inspection:
-1. Portal search may not index model names in technical attributes. Search a broad indexed title, then post-filter cards with repeatable '--match' (OR semantics; TRU codes match whole, models match token sequence):
+1. Portal search does not index bare ENSTRU/TRU codes (for example '271141.300.000024') or model names in technical attributes; passing a bare ENSTRU code as a keyword returns 0 results (CLI warns on stderr). Search a broad indexed title, then post-filter cards with repeatable '--match' (OR semantics; TRU codes match whole, models match token sequence):
    'zakup-samruk discover --keyword "реле защиты" --match "BF-80/Q" --match "271224.300.000003"'
 2. Inspect individual lots or announcements (read-only JSONL, does not write '1_selecting/'):
    'zakup-samruk inspect --lot <LOT_ID>'
    'zakup-samruk inspect --announcement <ANN_ID> --match "<TRU_OR_MODEL>"'
-3. Report target lot sums separately from total announcement sums; a document list does not mean PDFs were read.
+3. Check 'tender_priority' on returned records (for example 'HOLDING_PRODUCER' for domestic/ОТП priority restrictions). Report target lot sums separately from total announcement sums; a document list does not mean PDFs were read.
 
 Reliability, retries, and CLI internals:
 1. Modules under 'scripts/platforms/samruk/': 'cli.py' (CLI commands), 'search.py' (queue/retries), 'browser.py' (Firefox sessions/timeouts), 'samruk-browser.js' (navigation/interception/filtering/pagination), 'records.py' (record mapping).

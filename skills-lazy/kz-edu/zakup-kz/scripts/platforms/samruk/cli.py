@@ -79,6 +79,7 @@ def build_parser():
     find = commands.add_parser("find", parents=[common], help="search open Samruk-Kazyna lots via Playwright")
     find.add_argument("keywords", nargs="*", help="search phrases")
     find.add_argument("--keywords", dest="keyword_sets", action="append", default=[], help="load keywords/<NAME>.yaml")
+    find.add_argument("--group", dest="keyword_groups", action="append", default=[], help="load keywords/groups/<NAME>.yaml")
     find.add_argument("--workspace", type=Path, default=None)
     find.add_argument("--limit", type=int, default=20)
     find.add_argument("--jobs", type=int, choices=range(1, 4), default=2)
@@ -95,6 +96,7 @@ def build_parser():
     discover.add_argument("--workspace", type=Path, default=None)
     discover.add_argument("--keyword", action="append", default=[])
     discover.add_argument("--keywords", "--profile", dest="keyword_sets", action="append", default=[])
+    discover.add_argument("--group", dest="keyword_groups", action="append", default=[])
     discover.add_argument("--radar", action="store_true")
     discover.add_argument("--announcement", action="append", type=int)
     discover.add_argument("--status", choices=ADVERT_FILTERS)
@@ -127,6 +129,7 @@ def build_parser():
     scan = commands.add_parser("scan-docs", parents=[common], help="scan lot docs for keyword set tech_doc_terms")
     scan.add_argument("path", type=Path)
     scan.add_argument("--keywords", dest="keyword_sets", action="append", default=[])
+    scan.add_argument("--group", dest="keyword_groups", action="append", default=[])
     scan.add_argument("--workspace", type=Path, default=None)
 
     return parser
@@ -149,14 +152,17 @@ def main(argv=None):
             workspace = resolve_workspace(args.workspace, required=False)
             keywords = list(args.keywords)
             loaded_sets = []
-            if args.keyword_sets:
+            if args.keyword_sets or args.keyword_groups:
                 resolved_kw, loaded_sets = resolve_workspace_keywords(
-                    workspace, platform="samruk", keyword_sets=args.keyword_sets
+                    workspace,
+                    platform="samruk",
+                    keyword_sets=args.keyword_sets or None,
+                    keyword_groups=args.keyword_groups or None,
                 )
                 keywords = list(dict.fromkeys([*keywords, *resolved_kw]))
             if not keywords and not args.announcement:
                 raise CliUsageError(
-                    "Provide at least one keyword or --keywords SET (or --announcement with --all-status).",
+                    "Provide at least one keyword, --keywords SET, or --group GROUP (or --announcement with --all-status).",
                     platform="samruk",
                 )
             _, rc = run_search(
@@ -183,9 +189,12 @@ def main(argv=None):
                 keywords = []
             elif args.keyword:
                 keywords = list(dict.fromkeys(args.keyword))
-            elif args.keyword_sets:
+            elif args.keyword_sets or args.keyword_groups:
                 keywords, loaded_sets = resolve_workspace_keywords(
-                    workspace, platform="samruk", keyword_sets=args.keyword_sets
+                    workspace,
+                    platform="samruk",
+                    keyword_sets=args.keyword_sets or None,
+                    keyword_groups=args.keyword_groups or None,
                 )
             else:
                 keywords, loaded_sets = resolve_workspace_keywords(workspace, platform="samruk")
@@ -233,7 +242,7 @@ def main(argv=None):
                     jobs=args.jobs,
                     limit=args.limit,
                     stream=True,
-                    works_only=not (args.keyword or args.keyword_sets),
+                    works_only=not (args.keyword or args.keyword_sets or args.keyword_groups),
                     on_result=_on_row,
                     keyword_sets=loaded_sets,
                     no_filters=args.no_filters,
@@ -284,7 +293,12 @@ def main(argv=None):
             return 0
         if args.command == "scan-docs":
             workspace = resolve_workspace(args.workspace, required=False)
-            report = scan_docs(args.path, args.keyword_sets or None, workspace=workspace)
+            report = scan_docs(
+                args.path,
+                args.keyword_sets or None,
+                keyword_groups=args.keyword_groups or None,
+                workspace=workspace,
+            )
             if args.json_output:
                 print(json.dumps(report, ensure_ascii=False))
             else:

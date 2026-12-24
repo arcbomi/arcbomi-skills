@@ -1,5 +1,6 @@
 """Regression checks for partial results and retry scheduling in Samruk search."""
 import contextlib
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from platforms.samruk import cli as samruk_cli  # noqa: E402
+from platforms.samruk import records  # noqa: E402
 from platforms.samruk import search  # noqa: E402
 from zakup_core.errors import BrowserUnavailableError  # noqa: E402
 
@@ -97,6 +99,58 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(payload2["code"], "BROWSER_UNAVAILABLE")
         self.assertEqual(payload2["exit_code"], 42)
         self.assertEqual(payload2["platform"], "samruk")
+
+    def test_cpp_method_and_tender_priority_in_records(self):
+        self.assertEqual(records.METHODS["CPP"], "Запрос ценовых предложений на понижение")
+        row = {
+            "id": 999,
+            "advertId": 123456,
+            "advertNumber": 123456,
+            "number": "1",
+            "nameRu": "Трансформатор тока",
+            "advertStatus": "PUBLISHED",
+            "lotStatus": "PUBLISHED",
+            "acceptanceBeginDateTime": "2026-01-01T09:00:00+05:00",
+            "acceptanceEndDateTime": "2026-12-31T18:00:00+05:00",
+            "sumTruNoNds": 1500000,
+            "tenderType": "CPP",
+            "tenderPriority": "HOLDING_PRODUCER",
+            "truHistory": {"code": "271141.300.000024"},
+        }
+        now = datetime.fromisoformat("2026-06-01T12:00:00+05:00")
+        detail = records.lot_detail(row)
+        self.assertEqual(detail["tender_priority"], "HOLDING_PRODUCER")
+
+        cand = records.candidate(row, now)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["method"], "Запрос ценовых предложений на понижение")
+        self.assertEqual(cand["tender_priority"], "HOLDING_PRODUCER")
+
+        radar = records.radar_candidate(row)
+        self.assertEqual(radar["method"], "Запрос ценовых предложений на понижение")
+        self.assertEqual(radar["tender_priority"], "HOLDING_PRODUCER")
+
+    def test_bare_enstru_keyword_emits_stderr_warning(self):
+        @contextlib.contextmanager
+        def browser():
+            yield object()
+
+        def empty_lookup(session, **kwargs):
+            return {"rows": [], "visited": [], "error": None}
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(search, "browser_session", browser), \
+             patch.object(search, "browser_search", empty_lookup), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            rc = samruk_cli.main(["find", "--jobs", "1", "271141.300.000024"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_buf.getvalue()), [])
+        stderr = err_buf.getvalue()
+        self.assertIn("271141.300.000024", stderr)
+        self.assertIn("--match", stderr)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime
 import json
+import re
 import subprocess
 import sys
 from threading import local
@@ -21,6 +22,8 @@ from zakup_core.errors import (
     handle_cli_error,
 )
 from zakup_core.keywords import apply_keyword_filters, format_filter_summary
+
+ENSTRU_CODE_RE = re.compile(r"^[0-9]{6}\.[0-9]{3}\.[0-9]{6}$")
 
 
 def run_search(
@@ -48,6 +51,17 @@ def run_search(
     inspect = bool(lots or announcement_lots)
     clean_keywords = list(dict.fromkeys(k.strip() for k in keywords if k.strip()))
     ids = announcements or lots or announcement_lots
+    if not ids:
+        enstru_keywords = [kw for kw in clean_keywords if ENSTRU_CODE_RE.match(kw)]
+        if enstru_keywords:
+            codes = ", ".join(enstru_keywords)
+            print(
+                f"Warning: zakup.sk.kz search does not index bare ENSTRU/TRU codes ({codes}) "
+                f"and typically returns 0 results. Use broad text keywords with --match <TRU> instead "
+                f"(e.g. --match {enstru_keywords[0]}).",
+                file=sys.stderr,
+                flush=True,
+            )
     lookups = list(dict.fromkeys(ids or clean_keywords))
     workers = local()
     stacks = []

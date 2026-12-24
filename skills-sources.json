@@ -24,6 +24,9 @@
     "zakup-goszakup": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-goszakup",
     "zakup-samruk": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-samruk",
     "zakup-eurasiantech": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-eurasiantech",
+    "zakup-erg": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-erg",
+    "zakup-mitwork": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-mitwork",
+    "zakup-tizilim": "skills-lazy/kz-edu/zakup-kz/scripts/zakup-tizilim",
     "tenders": "skills-lazy/kz-edu/zakup-kz/scripts/tenders",
     "skills-sync": "scripts/skills-sync"
   },

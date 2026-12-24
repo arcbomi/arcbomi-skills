@@ -387,7 +387,11 @@ def find_lots(
                 for key in matches:
                     if key not in emitted:
                         emitted.add(key)
-                        print(json.dumps(candidates[key][1], ensure_ascii=False), flush=True)
+                        item_out = candidates[key][1]
+                        if per_keyword:
+                            matched_kws = sorted(kw for kw, ids in matches_by_keyword.items() if kw and key in ids)
+                            item_out = {**item_out, "matched_keywords": matched_kws}
+                        print(json.dumps(item_out, ensure_ascii=False), flush=True)
                 print(f"{keyword!r}: {len(matches)} results", file=sys.stderr, flush=True)
 
     if filtered_out:
@@ -402,7 +406,12 @@ def find_lots(
         selected = set()
         for matches in matches_by_keyword.values():
             selected.update(sorted(matches, key=lambda key: candidates[key][0])[:limit])
-        ordered = sorted((candidates[key] for key in selected), key=lambda entry: entry[0])
+        ordered = []
+        for key in selected:
+            sort_key, item = candidates[key]
+            matched_kws = sorted(kw for kw, ids in matches_by_keyword.items() if kw and key in ids)
+            ordered.append((sort_key, {**item, "matched_keywords": matched_kws}))
+        ordered.sort(key=lambda entry: entry[0])
     else:
         ordered = sorted(candidates.values(), key=lambda entry: entry[0])[:limit]
 

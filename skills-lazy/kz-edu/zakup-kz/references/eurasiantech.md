@@ -17,7 +17,7 @@ Options and behavior:
 2. '--tab': 'active' ('/Home/Purchases', default), 'archive' ('/Home/Arhiv'), 'canceled' ('/Home/Canceled').
 3. Omitting keywords on 'zakup-eurasiantech find' lists newest active procurements.
 4. '--strict' filters by whole words in the announcement title (portal server search also matches hidden lot specs, so '--strict' removes title mismatches).
-5. '--keywords SET', '--no-filters', '--max-budget KZT', '--workspace DIR', '--new', '--per-keyword', '--stream' (JSONL), '--json', and exit code 2 ('PARTIAL_SEARCH_FAILURE') match Goszakup behavior.
+5. '--keywords SET', '--no-filters', '--max-budget KZT', '--workspace DIR', '--new', '--per-keyword', '--stream' (JSONL), '--json', and exit code 2 ('PARTIAL_SEARCH_FAILURE') match Goszakup behavior. With '--per-keyword', each returned JSON object also includes 'matched_keywords' (sorted list of keywords that matched that announcement).
 
 Portal and API mechanics:
 1. Server-rendered HTML (ASP.NET Core MVC): no public JSON/Swagger API exists. 'scripts/platforms/eurasiantech/client.py' parses '<div id="purchase_grid"><table>' from '/Home/Purchases', '/Home/Arhiv', and '/Home/Canceled', and raises 'PORTAL_PARSE_ERROR' (exit 41) if the grid is missing (for example login or error page).

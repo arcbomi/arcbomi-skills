@@ -1,4 +1,4 @@
-"""Keyword set YAML loading, selecting.md frontmatter linking, and tech-doc scanning."""
+"""Keyword set & group YAML loading, selecting.yaml/selecting.md linking, and tech-doc scanning."""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -27,6 +27,7 @@ from zakup_core.errors import (
 from zakup_core.workspace import (
     ALMATY,
     discover_workspace,
+    find_keyword_groups_dir,
     find_keywords_dir,
     find_selecting_rules,
     state_dirs_for_read,
@@ -599,6 +600,187 @@ def validate_keyword_set(ks_or_path, *, workspace=None):
 
 
 # ---------------------------------------------------------------------------
+# KeywordGroup model and loading (keywords/groups/*.yaml)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class KeywordGroup:
+    id: str
+    name: str = ""
+    bin: str = ""
+    keyword_sets: list = field(default_factory=list)
+    platforms: list = field(default_factory=list)
+    filters: dict = field(default_factory=dict)
+    notes: str = ""
+    research_meta: dict = field(default_factory=dict)
+    source_path: str = ""
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "bin": self.bin,
+            "keyword_sets": list(self.keyword_sets),
+            "platforms": list(self.platforms),
+            "filters": dict(self.filters),
+            "notes": self.notes,
+            "research_meta": dict(self.research_meta),
+            "source_path": self.source_path,
+        }
+
+
+def _keyword_group_from_dict(data, default_id, source_path=""):
+    raw_bin = data.get("bin")
+    bin_str = "" if raw_bin is None else str(raw_bin).strip()
+    raw_notes = data.get("notes")
+    notes_str = "" if raw_notes is None else str(raw_notes).strip()
+    return KeywordGroup(
+        id=str(data.get("id") or default_id).strip(),
+        name=str(data.get("name") or "").strip(),
+        bin=bin_str,
+        keyword_sets=_as_str_list(data.get("keyword_sets")),
+        platforms=_as_str_list(data.get("platforms")),
+        filters=dict(data.get("filters") or {}) if isinstance(data.get("filters"), dict) else {},
+        notes=notes_str,
+        research_meta=dict(data.get("research_meta") or {}) if isinstance(data.get("research_meta"), dict) else {},
+        source_path=str(source_path),
+    )
+
+
+def load_keyword_group(name, *, workspace=None):
+    """Load a keyword group from keywords/groups/<name>.yaml."""
+    clean_name = Path(str(name)).stem if str(name).endswith((".yaml", ".yml")) else str(name).strip()
+    if not clean_name:
+        raise KeywordSetNotFoundError("Keyword group name cannot be empty.")
+
+    direct = Path(str(name)).expanduser()
+    if direct.is_file() and direct.suffix.lower() in (".yaml", ".yml"):
+        data = load_yaml_text(direct.read_text(encoding="utf-8"), source=str(direct))
+        return _keyword_group_from_dict(data, direct.stem, source_path=str(direct))
+
+    groups_dir = find_keyword_groups_dir(workspace)
+    if groups_dir is not None:
+        for ext in (".yaml", ".yml"):
+            candidate = groups_dir / f"{clean_name}{ext}"
+            if candidate.is_file():
+                data = load_yaml_text(candidate.read_text(encoding="utf-8"), source=str(candidate))
+                return _keyword_group_from_dict(data, clean_name, source_path=str(candidate))
+
+    raise KeywordSetNotFoundError(
+        f"Keyword group not found: {name!r}",
+        hint="Create keywords/groups/<name>.yaml in the workspace root or pass an existing group name.",
+    )
+
+
+def list_keyword_groups(workspace=None):
+    """List all available keyword groups in keywords/groups/*.yaml."""
+    results = []
+    groups_dir = find_keyword_groups_dir(workspace)
+    if groups_dir is not None:
+        for path in sorted(groups_dir.iterdir()):
+            if path.is_file() and path.suffix.lower() in (".yaml", ".yml"):
+                results.append(load_keyword_group(path, workspace=workspace))
+    return results
+
+
+def validate_keyword_group(group_or_path, *, workspace=None):
+    """Validate a KeywordGroup or path and verify all referenced keyword_sets exist."""
+    if isinstance(group_or_path, KeywordGroup):
+        group = group_or_path
+    else:
+        group = load_keyword_group(group_or_path, workspace=workspace)
+    issues = []
+    if not group.id:
+        issues.append("Missing required field: id")
+    if not group.name:
+        issues.append("Missing required field: name")
+    if not group.keyword_sets:
+        issues.append("At least one entry in keyword_sets is required")
+    for num_key in ("min_budget", "max_budget", "min_days_left"):
+        val = group.filters.get(num_key)
+        if val is not None and not isinstance(val, (int, float)):
+            issues.append(f"filters.{num_key} must be a number")
+    ws_for_lookup = workspace
+    if ws_for_lookup is None and group.source_path:
+        # source_path is <root>/keywords/groups/<id>.yaml -> root is parent.parent.parent
+        src = Path(group.source_path)
+        if src.parent.name == "groups" and src.parent.parent.name == "keywords":
+            ws_for_lookup = src.parent.parent.parent
+    for set_name in group.keyword_sets:
+        try:
+            load_keyword_set(set_name, workspace=ws_for_lookup)
+        except (KeywordSetNotFoundError, WorkspaceConfigError) as exc:
+            issues.append(f"Referenced keyword set {set_name!r} invalid or missing: {exc}")
+    return issues
+
+
+def _apply_group_filters_to_set(ks, group_filters):
+    """Return a KeywordSet copy with group-level filters merged into the set's filters."""
+    if not group_filters:
+        return ks
+    merged = dict(ks.filters)
+    for key in ("min_budget", "min_days_left"):
+        gv = _to_float(group_filters.get(key))
+        sv = _to_float(merged.get(key))
+        if gv is not None:
+            merged[key] = max(sv, gv) if sv is not None else gv
+    gv_max = _to_float(group_filters.get("max_budget"))
+    sv_max = _to_float(merged.get("max_budget"))
+    if gv_max is not None:
+        merged["max_budget"] = min(sv_max, gv_max) if sv_max is not None else gv_max
+    for list_key in ("methods", "regions"):
+        g_vals = _as_str_list(group_filters.get(list_key))
+        s_vals = _as_str_list(merged.get(list_key))
+        if g_vals:
+            merged[list_key] = list(dict.fromkeys([*s_vals, *g_vals])) if s_vals else g_vals
+    g_excl = _as_str_list(group_filters.get("exclude_customers"))
+    s_excl = _as_str_list(merged.get("exclude_customers"))
+    if g_excl:
+        merged["exclude_customers"] = list(dict.fromkeys([*s_excl, *g_excl]))
+    return KeywordSet(
+        id=ks.id,
+        name=ks.name,
+        platforms=list(ks.platforms),
+        tru_codes=list(ks.tru_codes),
+        search_terms={
+            "ru": list(ks.search_terms.get("ru") or []),
+            "kk": list(ks.search_terms.get("kk") or []),
+        },
+        tech_doc_terms={
+            "must_any": list(ks.tech_doc_terms.get("must_any") or []),
+            "boost": list(ks.tech_doc_terms.get("boost") or []),
+            "exclude": list(ks.tech_doc_terms.get("exclude") or []),
+        },
+        filters=merged,
+        research_meta=dict(ks.research_meta),
+        source_path=ks.source_path,
+    )
+
+
+def resolve_keyword_group(group_or_name, *, workspace=None):
+    """Load a KeywordGroup and resolve all its referenced KeywordSet objects (with group filters)."""
+    group = (
+        group_or_name
+        if isinstance(group_or_name, KeywordGroup)
+        else load_keyword_group(group_or_name, workspace=workspace)
+    )
+    ws_for_lookup = workspace
+    if ws_for_lookup is None and group.source_path:
+        src = Path(group.source_path)
+        if src.parent.name == "groups" and src.parent.parent.name == "keywords":
+            ws_for_lookup = src.parent.parent.parent
+    resolved_sets = []
+    seen = set()
+    for set_name in group.keyword_sets:
+        ks = load_keyword_set(set_name, workspace=ws_for_lookup)
+        if ks.id in seen:
+            continue
+        seen.add(ks.id)
+        resolved_sets.append(_apply_group_filters_to_set(ks, group.filters))
+    return group, resolved_sets
+
+
+# ---------------------------------------------------------------------------
 # Keyword YAML hard filters (#1)
 # ---------------------------------------------------------------------------
 
@@ -759,21 +941,23 @@ def format_filter_summary(filtered):
 
 
 # ---------------------------------------------------------------------------
-# selecting.md frontmatter parsing & keyword linking
+# selecting.yaml / selecting.md config parsing & keyword linking
 # ---------------------------------------------------------------------------
 
 def parse_selecting_frontmatter(workspace):
-    """Parse YAML frontmatter from 1_selecting/selecting.md (or legacy selecting.md)."""
+    """Parse selecting.yaml (preferred) or legacy selecting.md YAML frontmatter."""
     rules = find_selecting_rules(workspace)
     if rules is None:
         raise WorkspaceConfigError(
-            f"No selecting.md found in {workspace} or {Path(workspace) / '1_selecting'}",
-            hint="Create 1_selecting/selecting.md with YAML frontmatter defining keyword_sets or keywords.",
+            f"No selecting.yaml (or selecting.md) found in {workspace} or {Path(workspace) / '1_selecting'}",
+            hint="Create 1_selecting/selecting.yaml defining keyword_sets, keyword_groups, or keywords.",
         )
     content = rules.read_text(encoding="utf-8")
+    if rules.suffix.lower() in (".yaml", ".yml"):
+        return load_yaml_text(content, source=str(rules))
     if not content.startswith("---\n"):
         raise WorkspaceConfigError(
-            f"{rules} must start with YAML frontmatter (---) defining keyword_sets or keywords."
+            f"{rules} must start with YAML frontmatter (---) defining keyword_sets, keyword_groups, or keywords."
         )
     settings, end, _ = content.removeprefix("---\n").partition("\n---")
     if not end:
@@ -781,23 +965,41 @@ def parse_selecting_frontmatter(workspace):
     return load_yaml_text(settings, source=str(rules))
 
 
-def resolve_workspace_keywords(workspace, *, platform="goszakup", keyword_sets=None):
-    """Resolve search terms from explicit keyword sets or 1_selecting/selecting.md."""
+parse_selecting_config = parse_selecting_frontmatter
+
+
+def _append_unique_sets(loaded_sets, seen_ids, new_sets):
+    for ks in new_sets:
+        if ks.id not in seen_ids:
+            seen_ids.add(ks.id)
+            loaded_sets.append(ks)
+
+
+def resolve_workspace_keywords(workspace, *, platform="goszakup", keyword_sets=None, keyword_groups=None):
+    """Resolve search terms from explicit keyword sets/groups or 1_selecting/selecting.yaml."""
     terms = []
     loaded_sets = []
+    seen_ids = set()
 
-    if keyword_sets:
-        for name in keyword_sets:
+    if keyword_sets or keyword_groups:
+        for grp_name in (keyword_groups or ()):
+            _, grp_sets = resolve_keyword_group(grp_name, workspace=workspace)
+            _append_unique_sets(loaded_sets, seen_ids, grp_sets)
+        for name in (keyword_sets or ()):
             ks = load_keyword_set(name, workspace=workspace)
-            loaded_sets.append(ks)
+            _append_unique_sets(loaded_sets, seen_ids, [ks])
+        for ks in loaded_sets:
             terms.extend(ks.all_search_terms())
         return list(dict.fromkeys(terms)), loaded_sets
 
     fm = parse_selecting_frontmatter(workspace)
-    linked_names = _as_str_list(fm.get("keyword_sets"))
-    for name in linked_names:
+    for grp_name in _as_str_list(fm.get("keyword_groups")):
+        _, grp_sets = resolve_keyword_group(grp_name, workspace=workspace)
+        _append_unique_sets(loaded_sets, seen_ids, grp_sets)
+    for name in _as_str_list(fm.get("keyword_sets")):
         ks = load_keyword_set(name, workspace=workspace)
-        loaded_sets.append(ks)
+        _append_unique_sets(loaded_sets, seen_ids, [ks])
+    for ks in loaded_sets:
         terms.extend(ks.all_search_terms())
 
     if platform == "samruk" and fm.get("samruk_keywords"):
@@ -808,7 +1010,7 @@ def resolve_workspace_keywords(workspace, *, platform="goszakup", keyword_sets=N
     deduped = list(dict.fromkeys(terms))
     if not deduped:
         raise WorkspaceConfigError(
-            f"selecting.md in {workspace} defines neither keyword_sets nor keywords."
+            f"selecting.yaml/selecting.md in {workspace} defines none of keyword_sets, keyword_groups, or keywords."
         )
     return deduped, loaded_sets
 
@@ -922,21 +1124,30 @@ def _read_scannable_text_with_meta(path):
     return extract_text_with_meta(path.read_bytes(), path.name, enable_ocr=True)
 
 
-def scan_docs(target_path, keyword_sets=None, *, workspace=None, max_snippets=50):
+def scan_docs(target_path, keyword_sets=None, *, keyword_groups=None, workspace=None, max_snippets=50):
     """Scan extracted .txt (and .pdf/.docx if needed) files for tech_doc_terms and key fields."""
     loaded = []
+    seen_ids = set()
+    loaded_group_ids = []
+    for grp in (keyword_groups or ()):
+        group_obj, grp_sets = resolve_keyword_group(grp, workspace=workspace)
+        loaded_group_ids.append(group_obj.id)
+        _append_unique_sets(loaded, seen_ids, grp_sets)
     for item in (keyword_sets or ()):
-        if isinstance(item, KeywordSet):
-            loaded.append(item)
-        else:
-            loaded.append(load_keyword_set(item, workspace=workspace))
+        ks = item if isinstance(item, KeywordSet) else load_keyword_set(item, workspace=workspace)
+        _append_unique_sets(loaded, seen_ids, [ks])
 
     if not loaded and workspace is not None:
-        # Try loading keyword_sets linked in selecting.md
+        # Try loading keyword_groups and keyword_sets linked in selecting.yaml / selecting.md
         try:
             fm = parse_selecting_frontmatter(workspace)
+            for grp_name in _as_str_list(fm.get("keyword_groups")):
+                group_obj, grp_sets = resolve_keyword_group(grp_name, workspace=workspace)
+                loaded_group_ids.append(group_obj.id)
+                _append_unique_sets(loaded, seen_ids, grp_sets)
             for name in _as_str_list(fm.get("keyword_sets")):
-                loaded.append(load_keyword_set(name, workspace=workspace))
+                ks = load_keyword_set(name, workspace=workspace)
+                _append_unique_sets(loaded, seen_ids, [ks])
         except WorkspaceConfigError:
             pass
 
@@ -1024,6 +1235,7 @@ def scan_docs(target_path, keyword_sets=None, *, workspace=None, max_snippets=50
     return {
         "target": str(Path(target_path).expanduser().resolve()),
         "keyword_sets": [ks.id for ks in loaded],
+        "keyword_groups": loaded_group_ids,
         "files_scanned": files_scanned,
         "extract_errors": extract_errors,
         "ocr_events": ocr_events,

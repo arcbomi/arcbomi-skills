@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -62,6 +62,27 @@ def public_json(path):
     raise classify_network_error(last_error, platform="goszakup") from last_error
 
 
+def _dedupe_resolved_lots(lots):
+    """Deduplicate search-index rows referring to the same announcement, preferring active rows."""
+    ordered = sorted(lots, key=lambda lot: not bool((lot.get("status") or {}).get("is_active")))
+    deduped = []
+    seen_ann_ids = set()
+    seen_ann_nums = set()
+    for lot in ordered:
+        ann_id = lot.get("announcement_id")
+        ann_num = str(lot.get("announcement_number") or "").strip()
+        if ann_id is not None and ann_id in seen_ann_ids:
+            continue
+        if ann_num and ann_num in seen_ann_nums:
+            continue
+        if ann_id is not None:
+            seen_ann_ids.add(ann_id)
+        if ann_num:
+            seen_ann_nums.add(ann_num)
+        deduped.append(lot)
+    return deduped
+
+
 def resolve_lot(lot_number, announcement=None):
     lot_number = lot_number.strip()
     announcement = announcement.strip() if announcement else None
@@ -83,7 +104,8 @@ def resolve_lot(lot_number, announcement=None):
     ]
     if announcement:
         lots = [lot for lot in lots if lot["announcement_number"].strip() == announcement]
-    elif len(lots) > 1:
+    lots = _dedupe_resolved_lots(lots)
+    if not announcement and len(lots) > 1:
         active = [lot for lot in lots if (lot.get("status") or {}).get("is_active")]
         if len(active) == 1:
             lots = active
@@ -110,14 +132,69 @@ def _parse_iso_almaty(value):
     return dt.astimezone(ALMATY)
 
 
+def _lot_enstru_codes(lot):
+    codes = []
+    raw_key = lot.get("enstru_key")
+    if isinstance(raw_key, str) and raw_key.strip():
+        codes.append(raw_key.strip())
+    raw_enstru = lot.get("enstru")
+    if isinstance(raw_enstru, str) and raw_enstru.strip():
+        codes.append(raw_enstru.strip())
+    elif isinstance(raw_enstru, dict):
+        code = raw_enstru.get("code")
+        if isinstance(code, str) and code.strip():
+            codes.append(code.strip())
+    for item in lot.get("enstrus") or ():
+        if isinstance(item, dict):
+            code = item.get("code")
+            if isinstance(code, str) and code.strip():
+                codes.append(code.strip())
+    return list(dict.fromkeys(codes))
+
+
+def _extract_enstru(lot):
+    codes = _lot_enstru_codes(lot)
+    enstru_key = codes[0] if codes else None
+    enstru_name = None
+    for field in ("enstru_name", "enstru_name_ru", "enstru_name_kk"):
+        val = lot.get(field)
+        if isinstance(val, str) and val.strip():
+            enstru_name = " ".join(val.split())
+            break
+    if enstru_name is None:
+        raw_enstru = lot.get("enstru")
+        if isinstance(raw_enstru, dict):
+            for field in ("name_ru", "name", "name_kk"):
+                val = raw_enstru.get(field)
+                if isinstance(val, str) and val.strip():
+                    enstru_name = " ".join(val.split())
+                    break
+    if enstru_name is None:
+        enstrus = [item for item in (lot.get("enstrus") or ()) if isinstance(item, dict)]
+        matched_entry = next(
+            (item for item in enstrus if enstru_key and str(item.get("code") or "").strip() == enstru_key),
+            enstrus[0] if enstrus else None,
+        )
+        if matched_entry:
+            for field in ("name_ru", "name", "name_kk"):
+                val = matched_entry.get(field)
+                if isinstance(val, str) and val.strip():
+                    enstru_name = " ".join(val.split())
+                    break
+    return enstru_key, enstru_name
+
+
 def lot_summary(lot):
     deadline = lot["offer_end_date"]
-    return {
+    enstru_key, enstru_name = _extract_enstru(lot)
+    summary = {
         "announcement": lot["announcement_number"].strip(),
         "lot": lot["lot_number"].strip(),
         "title": lot["announcement_name_ru"] or lot["name_ru"],
         "lot_title": lot.get("name_ru"),
         "lot_title_kk": lot.get("name_kk"),
+        "enstru": enstru_key,
+        "enstru_key": enstru_key,
         "buyer": ", ".join(customer["name_ru"] for customer in lot["customers"])
         or lot["organization_name"],
         "location": ", ".join(address["name_ru"] for address in lot["delivery_addresses"]),
@@ -128,6 +205,9 @@ def lot_summary(lot):
         if deadline else None,
         "url": f"{ORIGIN}/announcement/{lot['announcement_id']}#lot-{lot['id']}",
     }
+    if enstru_name:
+        summary["enstru_name"] = enstru_name
+    return summary
 
 
 def procurement_workspace():
@@ -394,19 +474,36 @@ def prune_selecting(workspace, *, now=None, dry_run=False, fetcher=public_json):
     return result
 
 
-def open_lots(keyword, now):
+def open_lots(
+    keyword,
+    now,
+    *,
+    include_upcoming=False,
+    all_systems=False,
+    min_price=None,
+):
     lots = []
     offset = 0
+    status_in = "6__7__9" if include_upcoming else "7__9"
+    system_in = "1__2__3__6__7" if all_systems else 1
+    now_utc = now.astimezone(timezone.utc)
     while True:
-        query = urlencode({
-            "q": keyword,
-            "status_id__in": "7__9",
-            "system_id__in": 1,
-            "offer_start_date__lte": now.isoformat(),
-            "offer_end_date__gt": now.isoformat(),
+        params = {
+            "status_id__in": status_in,
+            "system_id__in": system_in,
             "limit": 100,
             "offset": offset,
-        })
+        }
+        if keyword:
+            params["q"] = keyword
+        if include_upcoming:
+            params["offer_end_date__gte"] = now_utc.isoformat()
+        else:
+            params["offer_start_date__lte"] = now_utc.isoformat()
+            params["offer_end_date__gt"] = now_utc.isoformat()
+        if min_price is not None:
+            params["total_price__gte"] = min_price
+        query = urlencode(params)
         data = public_json(f"lots/?{query}")
         lots.extend(data["results"])
         if not data["next"]:
@@ -428,18 +525,42 @@ def find_lots(
     *,
     keyword_sets=None,
     no_filters=False,
+    enstru_prefixes=None,
+    min_price=None,
+    include_upcoming=False,
+    all_systems=False,
 ):
+    if min_price is not None and max_budget is not None and min_price > max_budget:
+        raise CliUsageError("--min-price cannot exceed --max-budget.", platform="goszakup")
     excluded_lots, excluded_announcements = tracked_lots(workspace, new_only)
     now = datetime.now(ALMATY)
+    now_utc = now.astimezone(timezone.utc)
+    clean_prefixes = list(dict.fromkeys(p.strip() for p in (enstru_prefixes or ()) if p and p.strip()))
     candidates = {}
-    queries = keywords or WEBSITE_KEYWORDS
+    if keywords:
+        queries = keywords
+    elif clean_prefixes:
+        queries = clean_prefixes
+    else:
+        queries = WEBSITE_KEYWORDS
+    allowed_statuses = (6, 7, 9) if include_upcoming else (7, 9)
     matches_by_keyword = {}
     failures = []
     emitted = set()
     active_sets = [] if no_filters else list(keyword_sets or ())
     stream_filtered = []
     with ThreadPoolExecutor(max_workers=5) as pool:
-        searches = {pool.submit(open_lots, keyword, now): keyword for keyword in dict.fromkeys(queries)}
+        searches = {
+            pool.submit(
+                open_lots,
+                keyword,
+                now,
+                include_upcoming=include_upcoming,
+                all_systems=all_systems,
+                min_price=min_price,
+            ): keyword
+            for keyword in dict.fromkeys(queries)
+        }
         completed = as_completed(searches) if stream else searches
         for search in completed:
             keyword = searches[search]
@@ -451,23 +572,40 @@ def find_lots(
                 continue
             matches_by_keyword[keyword] = set()
             for lot in lots:
-                start, end = lot["offer_start_date"], lot["offer_end_date"]
-                if not start or not end or lot["status"]["id"] not in (7, 9):
+                status_id = (lot.get("status") or {}).get("id")
+                if status_id not in allowed_statuses:
                     continue
-                if not _parse_iso_almaty(start) <= now < _parse_iso_almaty(end):
-                    continue
+                start, end = lot.get("offer_start_date"), lot.get("offer_end_date")
+                if status_id == 6:
+                    if end is not None and _parse_iso_almaty(end).astimezone(timezone.utc) < now_utc:
+                        continue
+                else:
+                    if not start or not end:
+                        continue
+                    start_utc = _parse_iso_almaty(start).astimezone(timezone.utc)
+                    end_utc = _parse_iso_almaty(end).astimezone(timezone.utc)
+                    if not start_utc <= now_utc < end_utc:
+                        continue
                 if (lot["lot_number"].strip().upper() in excluded_lots
                         or lot["announcement_number"].strip() in excluded_announcements):
                     continue
-                if max_budget is not None and (
-                    lot["total_price"] is None or float(lot["total_price"]) > max_budget
+                if min_price is not None and (
+                    lot.get("total_price") is None or float(lot["total_price"]) < min_price
                 ):
                     continue
-                if not keywords and keyword == "информационной системы" and not (
+                if max_budget is not None and (
+                    lot.get("total_price") is None or float(lot["total_price"]) > max_budget
+                ):
+                    continue
+                if clean_prefixes:
+                    lot_codes = _lot_enstru_codes(lot)
+                    if not any(code.startswith(prefix) for code in lot_codes for prefix in clean_prefixes):
+                        continue
+                if not keywords and not clean_prefixes and keyword == "информационной системы" and not (
                     WEBSITE_NAME.search(lot["announcement_name_ru"] or "")
                 ):
                     continue
-                if strict and keywords and not re.fullmatch(r"\d{6}\.\d{3}\.\d{6}", keyword):
+                if strict and keywords and not re.fullmatch(r"\d+(?:\.\d+)*", keyword):
                     title_words = set(re.findall(r"\w+", " ".join(
                         lot.get(field) or "" for field in
                         ("announcement_name_ru", "name_ru", "announcement_name_kk", "name_kk")
@@ -483,7 +621,7 @@ def find_lots(
                 matches_by_keyword[keyword].add(lot["id"])
                 local = bool(re.search(r"\bг\.\s*Алматы\b", summary["location"], re.I))
                 candidates[lot["id"]] = (
-                    (not local, lot["status"]["id"] != 9, summary["deadline_almaty"]),
+                    (not local, status_id != 9, summary["deadline_almaty"] or "9999-12-31T23:59:59+05:00"),
                     summary,
                 )
             if stream:
@@ -507,8 +645,9 @@ def find_lots(
     else:
         ordered = sorted(candidates.values(), key=lambda entry: entry[0])[:limit]
     if not ordered and not failures:
+        statuses_label = "6/7/9" if include_upcoming else "7/9"
         print(
-            "No lots accepting bids match now (only statuses 7/9 with an open deadline are listed). "
+            f"No lots accepting bids match now (only statuses {statuses_label} with an open deadline are listed). "
             "Closed or expired lots are excluded; for state-company buyers try zakup.sk.kz.",
             file=sys.stderr,
         )
@@ -543,18 +682,36 @@ def _is_completed_or_awarded(lot):
         str(val) for val in (
             lot.get("status_name"),
             lot.get("status_name_kk"),
+            status_obj.get("name"),
             status_obj.get("name_ru"),
             status_obj.get("name_kk"),
         ) if val
-    ).casefold()
-    if status_id in (7, 9) or is_active is True:
+    ).casefold().replace("ё", "е")
+    if status_id in (6, 7, 9):
         return False
     if any(
         word in status_name
-        for word in ("отменен", "не состоял", "черновик", "опубликован (прием", "өтпеді", "күші жойылды")
+        for word in (
+            "отменен",
+            "не состоял",
+            "черновик",
+            "опубликован",
+            "прием заявок",
+            "рассмотрение",
+            "подведение итогов",
+            "приостановлен",
+            "отказ от заключения",
+            "уклонение",
+            "өтпеді",
+            "күші жойылды",
+            "жарияланды",
+            "қаралуда",
+            "тоқтатылды",
+            "бас тартылды",
+        )
     ):
         return False
-    if any(word in status_name for word in ("состоял", "договор", "исполнен", "завершен", "итог")):
+    if any(word in status_name for word in ("состоял", "договор", "исполнен", "завершен", "итог", "өтті", "шарт жасалды", "аяқталды")):
         return True
     if lot.get("results_publication_date"):
         return True
@@ -572,30 +729,58 @@ def _extract_winner_info(obj):
         name = " ".join(obj.split())
         return (name or None), None
     if isinstance(obj, dict):
-        name = (
+        raw_name = (
             obj.get("name_ru")
             or obj.get("name")
             or obj.get("supplier_name")
+            or obj.get("full_name_ru")
             or obj.get("full_name")
             or obj.get("organization_name")
+            or obj.get("name_kk")
+            or obj.get("full_name_kk")
         )
-        bin_val = obj.get("bin") or obj.get("iin") or obj.get("bin_iin") or obj.get("supplier_bin")
-        return (" ".join(str(name).split()) if name else None), (str(bin_val).strip() if bin_val else None)
+        raw_bin = (
+            obj.get("bin")
+            or obj.get("iin")
+            or obj.get("bin_iin")
+            or obj.get("iin_bin")
+            or obj.get("supplier_bin")
+        )
+        clean_name = " ".join(str(raw_name).split()) if raw_name is not None else ""
+        clean_bin = str(raw_bin).strip() if raw_bin is not None else ""
+        return (clean_name or None), (clean_bin or None)
     return None, None
 
 
 def _extract_awarded_amount(lot):
-    for key in ("awarded_amount", "contract_sum", "win_sum", "final_price", "fact_sum", "contract_price"):
+    for key in (
+        "awarded_amount",
+        "contract_price_without_vat",
+        "purchase_total_price_without_vat",
+        "contract_sum",
+        "win_sum",
+        "final_price",
+        "fact_sum",
+        "contract_price",
+    ):
         val = _to_number(lot.get(key))
         if val is not None:
             return val
     contract = lot.get("contract")
     if isinstance(contract, dict):
-        for key in ("contract_sum", "total_sum", "sum", "amount", "price"):
+        for key in ("contract_price_without_vat", "contract_sum", "total_sum", "sum", "amount", "price"):
             val = _to_number(contract.get(key))
             if val is not None:
                 return val
     return None
+
+
+def _lot_matches(lot_ref, lot_id):
+    if lot_ref is None or not lot_id:
+        return True
+    if isinstance(lot_ref, dict):
+        return str(lot_ref.get("id") or "") == lot_id
+    return str(lot_ref) == lot_id
 
 
 def _enrich_from_announcement(lot, fetcher):
@@ -611,40 +796,76 @@ def _enrich_from_announcement(lot, fetcher):
             winners_resp if isinstance(winners_resp, list) else []
         )
         for row in rows or []:
-            row_lot = row.get("lot") if isinstance(row, dict) else None
-            if row_lot is None or str(row_lot.get("id") or "") == lot_id:
-                winner_name, winner_bin = _extract_winner_info(row.get("main_winner"))
+            if not isinstance(row, dict):
+                continue
+            if _lot_matches(row.get("lot"), lot_id):
+                w_name, w_bin = _extract_winner_info(row.get("main_winner"))
+                if w_name:
+                    winner_name = w_name
+                if w_bin:
+                    winner_bin = w_bin
                 if contract_sum is None:
-                    contract_sum = _to_number(
-                        row.get("contract_sum") or row.get("awarded_amount") or row.get("win_sum") or row.get("price")
-                    )
+                    for key in ("contract_sum", "awarded_amount", "win_sum", "price"):
+                        val = _to_number(row.get(key))
+                        if val is not None:
+                            contract_sum = val
+                            break
                 if winner_name:
                     break
-    except (ZakupError, URLError, HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError):
+    except (ZakupError, URLError, HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
 
-    if contract_sum is None:
+    if contract_sum is None or winner_name is None or winner_bin is None:
         try:
             contracts_resp = fetcher(f"announcements/{ann_id}/contracts/")
             c_rows = contracts_resp if isinstance(contracts_resp, list) else (
                 contracts_resp.get("results") or contracts_resp.get("result") or []
                 if isinstance(contracts_resp, dict) else []
             )
+            matching = []
             for crow in c_rows:
                 if not isinstance(crow, dict):
                     continue
-                c_lot = crow.get("lot")
-                if c_lot is not None and isinstance(c_lot, dict) and str(c_lot.get("id") or "") != lot_id:
+                if not _lot_matches(crow.get("lot"), lot_id):
                     continue
-                val = _to_number(
-                    crow.get("contract_sum") or crow.get("total_sum") or crow.get("sum") or crow.get("amount")
+                nested_c = crow.get("contract") if isinstance(crow.get("contract"), dict) else {}
+                c_status_obj = nested_c.get("status") if isinstance(nested_c.get("status"), dict) else (
+                    crow.get("status") if isinstance(crow.get("status"), dict) else {}
                 )
-                if val is not None:
-                    contract_sum = val
-                    if not winner_name:
-                        winner_name, winner_bin = _extract_winner_info(crow.get("supplier") or crow.get("winner"))
+                c_status = " ".join(
+                    str(v) for v in (c_status_obj.get("name"), c_status_obj.get("name_ru"), c_status_obj.get("name_kk")) if v
+                ).casefold().replace("ё", "е")
+                is_cancelled = any(
+                    w in c_status for w in ("расторгнут", "недействител", "не действител", "отменен")
+                )
+                matching.append((is_cancelled, crow, nested_c))
+            # Prefer active/executed contracts over cancelled ones.
+            matching.sort(key=lambda item: item[0])
+            for _, crow, nested_c in matching:
+                if contract_sum is None:
+                    for key in (
+                        "contract_price_without_vat",
+                        "purchase_total_price_without_vat",
+                        "contract_sum",
+                        "total_sum",
+                        "sum",
+                        "amount",
+                    ):
+                        val = _to_number(crow.get(key))
+                        if val is not None and val > 0:
+                            contract_sum = val
+                            break
+                if not winner_name or not winner_bin:
+                    c_name, c_bin = _extract_winner_info(
+                        crow.get("supplier") or crow.get("winner") or nested_c.get("supplier_organization")
+                    )
+                    if c_name and not winner_name:
+                        winner_name = c_name
+                    if c_bin and not winner_bin:
+                        winner_bin = c_bin
+                if contract_sum is not None and winner_name and winner_bin:
                     break
-        except (ZakupError, URLError, HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError):
+        except (ZakupError, URLError, HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
 
     return winner_name, winner_bin, contract_sum

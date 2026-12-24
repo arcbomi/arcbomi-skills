@@ -67,6 +67,14 @@ PLATFORM_ALIASES = {
     "eurasiantech": "eurasiantech",
     "eurasiantech-tender": "eurasiantech",
     "et": "eurasiantech",
+    "tizilim": "tizilim",
+    "nadloc": "tizilim",
+    "tz": "tizilim",
+    "mitwork": "mitwork",
+    "eep": "mitwork",
+    "mw": "mitwork",
+    "erg": "erg",
+    "torgi-erg": "erg",
 }
 
 IDENTIFIER_RE = re.compile(r"[0-9](?:[^\W_]|[.-])*")
@@ -90,11 +98,12 @@ def normalize_state(state):
 
 
 def normalize_platform(value):
-    """Normalize platform alias to canonical name: goszakup, samruk, or eurasiantech."""
+    """Normalize platform alias to canonical name."""
     key = str(value).strip().lower()
     if key not in PLATFORM_ALIASES:
         raise CliUsageError(
-            f"Unknown platform: {value!r}. Expected 'goszakup' (gov), 'samruk' (sk), or 'eurasiantech' (et)."
+            f"Unknown platform: {value!r}. Expected 'goszakup' (gov), 'samruk' (sk), "
+            "'eurasiantech' (et), 'tizilim' (tz), 'mitwork' (mw), or 'erg'."
         )
     return PLATFORM_ALIASES[key]
 
@@ -112,6 +121,12 @@ def detect_platform(workspace, *, default="goszakup"):
             return "samruk"
         if name in ("eurasiantech", "eurasiantech-tender", "et"):
             return "eurasiantech"
+        if name in ("tizilim", "nadloc", "tz"):
+            return "tizilim"
+        if name in ("mitwork", "eep", "mw"):
+            return "mitwork"
+        if name in ("erg", "torgi-erg"):
+            return "erg"
         if name in ("goszakup", "gov"):
             return "goszakup"
     return default
@@ -162,9 +177,13 @@ def state_dirs_for_read(root, canonical_state):
 
 
 def find_selecting_rules(root):
-    """Find selecting.md inside 1_selecting/ (preferred) or workspace root (fallback)."""
+    """Find selecting.yaml (preferred) or legacy selecting.md inside 1_selecting/ or workspace root."""
     root = Path(root)
     candidates = (
+        root / "1_selecting" / "selecting.yaml",
+        root / "1_selecting" / "selecting.yml",
+        root / "selecting.yaml",
+        root / "selecting.yml",
         root / "1_selecting" / "selecting.md",
         root / "selecting.md",
         root / "1_selecting" / "selecting rule.md",
@@ -188,6 +207,16 @@ def find_keywords_dir(workspace=None):
         for candidate in (discovered / "keywords", discovered.parent / "keywords"):
             if candidate.is_dir():
                 return candidate
+    return None
+
+
+def find_keyword_groups_dir(workspace=None):
+    """Locate root keywords/groups/ directory relative to a platform workspace or root."""
+    kw_dir = find_keywords_dir(workspace)
+    if kw_dir is not None:
+        groups_dir = kw_dir / "groups"
+        if groups_dir.is_dir():
+            return groups_dir
     return None
 
 

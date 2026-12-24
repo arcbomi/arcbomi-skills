@@ -220,6 +220,51 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
         self.assertFalse(data["found_in_public_listing"])
         self.assertTrue(data["auth_required"])
 
+    def test_find_lots_per_keyword_attaches_sorted_matched_keywords(self):
+        def fake_open(keyword, tab="active", max_budget=None, page_size=100, max_pages=10):
+            items, _ = et.parse_listing_html(SAMPLE_PURCHASES_HTML, tab=tab)
+            if keyword == "реле":
+                return [items[0]]
+            if keyword == "защита":
+                return [items[0], items[1]]
+            return []
+
+        out = io.StringIO()
+        with patch.object(et, "open_purchases", side_effect=fake_open), redirect_stdout(out):
+            et.find_lots(
+                keywords=["реле", "защита"],
+                limit=5,
+                workspace=self.workspace,
+                new_only=False,
+                max_budget=None,
+                strict=False,
+                per_keyword=True,
+                stream=False,
+                tab="active",
+            )
+        rows = json.loads(out.getvalue())
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(by_id["87350"]["matched_keywords"], ["защита", "реле"])
+        self.assertEqual(by_id["87193"]["matched_keywords"], ["защита"])
+
+        # Without --per-keyword, matched_keywords is omitted
+        out2 = io.StringIO()
+        with patch.object(et, "open_purchases", side_effect=fake_open), redirect_stdout(out2):
+            et.find_lots(
+                keywords=["реле"],
+                limit=5,
+                workspace=self.workspace,
+                new_only=False,
+                max_budget=None,
+                strict=False,
+                per_keyword=False,
+                stream=False,
+                tab="active",
+            )
+        rows2 = json.loads(out2.getvalue())
+        self.assertEqual(len(rows2), 1)
+        self.assertNotIn("matched_keywords", rows2[0])
+
     def test_tracked_eurasiantech_handles_none_and_ignores_gov_folders(self):
         self.assertEqual(et.tracked_eurasiantech(None, True), (set(), set()))
         (self.workspace / "3_lost" / "18047647-1_gov_tender").mkdir()
@@ -255,7 +300,7 @@ class ZakupCliSubprocessTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("expected 'gov', 'samruk', or 'eurasiantech'", proc.stderr)
+        self.assertIn("expected 'gov', 'samruk', 'eurasiantech', 'tizilim', 'mitwork', or 'erg'", proc.stderr)
 
     def test_cli_rejects_tab_on_gov_and_unsupported_brief_flags_on_eurasiantech(self):
         proc1 = subprocess.run(

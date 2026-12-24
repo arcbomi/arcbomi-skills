@@ -530,6 +530,7 @@ def build_parser():
     find = commands.add_parser("find", parents=[common], help="list open Goszakup lots accepting bids")
     find.add_argument("keywords", nargs="*", help="search terms (default: website procurement)")
     find.add_argument("--keywords", dest="keyword_sets", action="append", default=[], help="load keywords/<NAME>.yaml")
+    find.add_argument("--group", dest="keyword_groups", action="append", default=[], help="load keywords/groups/<NAME>.yaml")
     find.add_argument("--limit", type=positive_limit, default=5, help="maximum lots (default: 5)")
     find.add_argument("--workspace", type=Path, help="procurement workspace")
     find.add_argument("--per-keyword", action="store_true", help="apply the limit to each keyword")
@@ -538,7 +539,11 @@ def build_parser():
     find.add_argument("--new", action="store_true", help="skip lots already being reviewed or tracked")
     find.add_argument("--no-prune", action="store_true", help="skip auto-moving expired 1_selecting/ items to 1_giveup/")
     find.add_argument("--no-filters", action="store_true", help="bypass keyword YAML filters: rules")
+    find.add_argument("--min-price", type=lambda value: int(numeric_id(value)), metavar="KZT", help="minimum lot budget in KZT")
     find.add_argument("--max-budget", type=lambda value: int(numeric_id(value)), metavar="KZT", help="maximum lot budget in KZT")
+    find.add_argument("--enstru-prefix", dest="enstru_prefixes", action="append", default=[], metavar="PREFIX", help="filter by ENS-TRU code prefix (repeatable, e.g. 2711)")
+    find.add_argument("--include-upcoming", action="store_true", help="include status 6 (Опубликован) lots without requiring offer_start_date <= now")
+    find.add_argument("--all-systems", action="store_true", help="search all zakup.gov.kz systems (system_id__in=1__2__3__6__7)")
 
     prune = commands.add_parser("prune", parents=[common], help="move expired or invalid 1_selecting/ items to 1_giveup/")
     prune.add_argument("--workspace", type=Path, help="procurement workspace")
@@ -568,10 +573,11 @@ def build_parser():
     status.add_argument("application", type=numeric_id)
     status.add_argument("--session", type=session_name, default="egov")
 
-    discover = commands.add_parser("discover", parents=[common], help="search Goszakup using selecting.md or keyword sets and save candidates to 1_selecting/")
+    discover = commands.add_parser("discover", parents=[common], help="search Goszakup using selecting.yaml or keyword sets/groups and save candidates to 1_selecting/")
     discover.add_argument("--workspace", type=Path, default=None)
     discover.add_argument("--keyword", action="append", default=[], help="explicit search keyword (repeatable)")
     discover.add_argument("--keywords", "--profile", dest="keyword_sets", action="append", default=[], help="keyword set name (keywords/<NAME>.yaml)")
+    discover.add_argument("--group", dest="keyword_groups", action="append", default=[], help="keyword group name (keywords/groups/<NAME>.yaml)")
     discover.add_argument("--limit", type=positive_limit, default=25)
     discover.add_argument("--strict", action="store_true")
     discover.add_argument("--max-budget", type=lambda value: int(numeric_id(value)), default=None)
@@ -599,6 +605,7 @@ def build_parser():
     scan = commands.add_parser("scan-docs", parents=[common], help="scan lot docs for keyword set tech_doc_terms")
     scan.add_argument("path", type=Path, help="lot folder, docs/ directory, or document file")
     scan.add_argument("--keywords", dest="keyword_sets", action="append", default=[], help="keyword set name(s)")
+    scan.add_argument("--group", dest="keyword_groups", action="append", default=[], help="keyword group name(s)")
     scan.add_argument("--workspace", type=Path, default=None)
 
     return parser
@@ -617,8 +624,13 @@ def _run_discover(args):
     loaded_sets = []
     if args.keyword:
         keywords = list(dict.fromkeys(args.keyword))
-    elif args.keyword_sets:
-        keywords, loaded_sets = resolve_workspace_keywords(workspace, platform="goszakup", keyword_sets=args.keyword_sets)
+    elif args.keyword_sets or args.keyword_groups:
+        keywords, loaded_sets = resolve_workspace_keywords(
+            workspace,
+            platform="goszakup",
+            keyword_sets=args.keyword_sets or None,
+            keyword_groups=args.keyword_groups or None,
+        )
     else:
         keywords, loaded_sets = resolve_workspace_keywords(workspace, platform="goszakup")
 
@@ -634,8 +646,8 @@ def _run_discover(args):
                 workspace,
                 new_only=True,
                 max_budget=args.max_budget,
-                strict=args.strict or bool(args.keyword or args.keyword_sets),
-                per_keyword=bool(args.keyword or args.keyword_sets),
+                strict=args.strict or bool(args.keyword or args.keyword_sets or args.keyword_groups),
+                per_keyword=bool(args.keyword or args.keyword_sets or args.keyword_groups),
                 stream=False,
                 keyword_sets=loaded_sets,
                 no_filters=args.no_filters,
@@ -700,15 +712,26 @@ def main(argv=None):
                     )
             keywords = list(args.keywords)
             loaded_sets = []
-            if args.keyword_sets:
+            if args.keyword_sets or args.keyword_groups:
                 resolved_kw, loaded_sets = resolve_workspace_keywords(
-                    workspace, platform="goszakup", keyword_sets=args.keyword_sets
+                    workspace,
+                    platform="goszakup",
+                    keyword_sets=args.keyword_sets or None,
+                    keyword_groups=args.keyword_groups or None,
                 )
                 keywords = list(dict.fromkeys([*keywords, *resolved_kw]))
             find_kwargs = {}
             if loaded_sets or args.no_filters:
                 find_kwargs["keyword_sets"] = loaded_sets
                 find_kwargs["no_filters"] = args.no_filters
+            if args.enstru_prefixes:
+                find_kwargs["enstru_prefixes"] = args.enstru_prefixes
+            if args.min_price is not None:
+                find_kwargs["min_price"] = args.min_price
+            if args.include_upcoming:
+                find_kwargs["include_upcoming"] = True
+            if args.all_systems:
+                find_kwargs["all_systems"] = True
             find_lots(
                 keywords,
                 args.limit,
@@ -755,7 +778,12 @@ def main(argv=None):
                 print(dest)
         elif args.command == "scan-docs":
             workspace = resolve_workspace(args.workspace, required=False)
-            report = scan_docs(args.path, args.keyword_sets or None, workspace=workspace)
+            report = scan_docs(
+                args.path,
+                args.keyword_sets or None,
+                keyword_groups=args.keyword_groups or None,
+                workspace=workspace,
+            )
             if args.json_output:
                 print(json.dumps(report, ensure_ascii=False))
             else:

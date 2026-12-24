@@ -170,6 +170,86 @@ class CliDispatchTests(unittest.TestCase):
             if expected_platform is not None:
                 self.assertEqual(payload.get("platform"), expected_platform)
 
+    def test_zakup_keywords_groups_show_validate_and_scan_docs_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keywords" / "groups").mkdir(parents=True)
+            (root / "keywords" / "ktp.yaml").write_text(
+                "id: ktp\nname: KTP\nsearch_terms:\n  ru:\n    - БКТП\n"
+                "tech_doc_terms:\n  must_any:\n    - БКТП\n  boost:\n    - 10/0,4\n",
+                encoding="utf-8",
+            )
+            (root / "keywords" / "groups" / "client-a.yaml").write_text(
+                "id: client-a\nname: Client A\nbin: '123456789012'\nkeyword_sets:\n  - ktp\nplatforms:\n  - goszakup\n",
+                encoding="utf-8",
+            )
+
+            # `zakup keywords groups --json`
+            p_groups = subprocess.run(
+                [str(SCRIPTS_DIR / "zakup"), "keywords", "groups", "--workspace", str(root), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            groups = json.loads(p_groups.stdout)
+            self.assertEqual([g["id"] for g in groups], ["client-a"])
+            self.assertEqual(groups[0]["bin"], "123456789012")
+
+            # `zakup keywords list` (text output includes Groups summary)
+            p_list_txt = subprocess.run(
+                [str(SCRIPTS_DIR / "zakup"), "keywords", "list", "--workspace", str(root)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Groups:", p_list_txt.stdout)
+            self.assertIn("client-a", p_list_txt.stdout)
+
+            # `zakup keywords show client-a --json` (auto-detects group)
+            p_show = subprocess.run(
+                [str(SCRIPTS_DIR / "zakup"), "keywords", "show", "client-a", "--workspace", str(root), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            shown = json.loads(p_show.stdout)
+            self.assertEqual(shown["id"], "client-a")
+            self.assertEqual(shown["keyword_sets"], ["ktp"])
+
+            # `zakup keywords validate --json` validates both sets and groups
+            p_val = subprocess.run(
+                [str(SCRIPTS_DIR / "zakup"), "keywords", "validate", "--workspace", str(root), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            validated = json.loads(p_val.stdout)
+            self.assertEqual([(v["kind"], v["id"], v["valid"]) for v in validated], [
+                ("set", "ktp", True),
+                ("group", "client-a", True),
+            ])
+
+            # `zakup scan-docs --group client-a`
+            lot = root / "goszakup" / "1_selecting" / "18100001-1_ktp"
+            (lot / "docs").mkdir(parents=True)
+            (lot / "docs" / "spec.txt").write_text("БКТП 10/0,4 кВ\n", encoding="utf-8")
+            for cmd in (
+                [str(SCRIPTS_DIR / "zakup"), "scan-docs", str(lot), "--group", "client-a", "--workspace", str(root), "--json"],
+                [str(SCRIPTS_DIR / "zakup-goszakup"), "scan-docs", str(lot), "--group", "client-a", "--workspace", str(root), "--json"],
+                [str(SCRIPTS_DIR / "zakup-samruk"), "scan-docs", str(lot), "--group", "client-a", "--workspace", str(root), "--json"],
+                [str(SCRIPTS_DIR / "zakup-eurasiantech"), "scan-docs", str(lot), "--group", "client-a", "--workspace", str(root), "--json"],
+                [str(SCRIPTS_DIR / "tenders"), "scan-docs", str(lot), "--group", "client-a", "--workspace", str(root / "goszakup"), "--json"],
+            ):
+                p_scan = subprocess.run(cmd, capture_output=True, text=True, check=True)
+                out = json.loads(p_scan.stdout)
+                self.assertEqual(out["verdict"], "strong_match")
+                self.assertEqual(out["keyword_groups"], ["client-a"])
+
+            # Broken group reference exits 10 (WORKSPACE_CONFIG_ERROR)
+            (root / "keywords" / "groups" / "bad-ref.yaml").write_text(
+                "id: bad-ref\nname: Bad Ref\nkeyword_sets:\n  - missing-set\n",
+                encoding="utf-8",
+            )
+            p_bad = subprocess.run(
+                [str(SCRIPTS_DIR / "zakup"), "keywords", "validate", "--workspace", str(root), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_bad.returncode, 10)
+            err_payload = json.loads(p_bad.stderr)
+            self.assertEqual(err_payload["code"], "WORKSPACE_CONFIG_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

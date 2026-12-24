@@ -632,6 +632,279 @@ class KeywordFiltersAndBenchmarkTests(unittest.TestCase):
         self.assertFalse(zp._is_completed_or_awarded(canceled_kk))
         self.assertTrue(zp._is_completed_or_awarded(awarded))
 
+    def test_benchmark_unified_portal_is_active_true_and_contract_enrichment(self):
+        # Real zakup.gov.kz payloads set status.is_active=True on ALL statuses,
+        # and store prices/suppliers in contracts[].contract_price_without_vat
+        # and contracts[].contract.supplier_organization (with iin_bin).
+        awarded_oi = {
+            "id": 62124626,
+            "announcement_id": 41314138,
+            "announcement_number": "18000001-1",
+            "lot_number": "88560399-ОИ2",
+            "name_ru": "Подстанция трансформаторная комплектная",
+            "status": {"id": 16, "name": "Закупка состоялась", "is_active": True},
+            "status_name": "Закупка состоялась",
+            "total_price": 10000000.0,
+            "results_publication_date": "2026-12-04T04:31:21+00:00",
+        }
+        published_open = {
+            "id": 62124627,
+            "announcement_id": 41314139,
+            "status": {"id": 6, "name": "Опубликован", "is_active": True},
+            "status_name": "Опубликован",
+            "total_price": 5000000.0,
+        }
+        self.assertTrue(zp._is_completed_or_awarded(awarded_oi))
+        self.assertFalse(zp._is_completed_or_awarded(published_open))
+
+        def fake_fetcher(path):
+            if path.startswith("lots/?"):
+                return {"results": [published_open, awarded_oi], "next": None}
+            if path == "announcements/41314138/winners/":
+                return {"result": [{"lot": {"id": 62124626}, "main_winner": None}]}
+            if path == "announcements/41314138/contracts/":
+                return [
+                    {
+                        "lot": {"id": 62124626},
+                        "contract_price_without_vat": 9500000.0,
+                        "contract": {
+                            "status": {"name": "Расторгнут"},
+                            "supplier_organization": {"name_ru": "ТОО Старый", "iin_bin": "000000000001"},
+                        },
+                    },
+                    {
+                        "lot": {"id": 62124626},
+                        "contract_price_without_vat": 8500000.0,
+                        "contract": {
+                            "status": {"name": "Действует"},
+                            "supplier_organization": {"name_ru": "АО \"КТЗ\"", "iin_bin": "940140001056"},
+                        },
+                    },
+                ]
+            return []
+
+        report = zp.benchmark_lots(tru="271141.300.000024", limit=10, fetcher=fake_fetcher)
+        self.assertEqual(report["count_total"], 1)
+        self.assertEqual(report["count_with_awarded"], 1)
+        self.assertEqual(report["discount_stats"]["median_pct"], 15.0)
+        self.assertEqual(report["top_winners"][0]["supplier"], 'АО "КТЗ"')
+        self.assertEqual(report["top_winners"][0]["bin"], "940140001056")
+        self.assertEqual(report["lots"][0]["awarded_amount"], 8500000.0)
+
+    def test_benchmark_audit_edge_cases(self):
+        # ё folding & non-awarded statuses
+        self.assertFalse(zp._is_completed_or_awarded({
+            "status": {"id": 18, "is_active": True, "name": "Отменён"},
+            "results_publication_date": "2026-10-01T00:00:00+00:00",
+        }))
+        self.assertFalse(zp._is_completed_or_awarded({
+            "status": {"id": 19, "is_active": True, "name": "Уклонение от заключения договора"},
+        }))
+        # Whitespace-only values normalize to None
+        self.assertEqual(zp._extract_winner_info({"name_ru": "   ", "iin_bin": "   "}), (None, None))
+        # winner_bin backfilled from /contracts/ when /winners/ omits BIN, and int lot IDs filtered
+        lot = {
+            "id": 7001,
+            "announcement_id": 9001,
+            "status": {"id": 16, "is_active": True, "name": "Закупка состоялась"},
+            "total_price": 1000000.0,
+        }
+        def fake_fetcher(path):
+            if path == "announcements/9001/winners/":
+                return {"result": [{"lot": 7001, "main_winner": {"name_ru": "ТОО Тест"}}]}
+            if path == "announcements/9001/contracts/":
+                return [
+                    {"lot": 7002, "contract_price_without_vat": 100.0, "contract": {"supplier_organization": {"iin_bin": "999999999999"}}},
+                    {"lot": 7001, "contract_price_without_vat": 900000.0, "contract": {"status": {"name": "Действует"}, "supplier_organization": {"name_ru": "ТОО Тест", "iin_bin": "180540000001"}}},
+                ]
+            return []
+        w_name, w_bin, c_sum = zp._enrich_from_announcement(lot, fake_fetcher)
+        self.assertEqual((w_name, w_bin, c_sum), ("ТОО Тест", "180540000001", 900000.0))
+
+
+class BriefDedupEnstruAndSweepTests(unittest.TestCase):
+    def test_resolve_lot_deduplicates_identical_announcement_rows(self):
+        dup_inactive = make_lot(
+            lot_number="89635242-ЗЦП1",
+            announcement_number="18104450-1",
+            lot_id=991001,
+            announcement_id=41860122,
+        )
+        dup_inactive["status"] = {"id": 9, "is_active": False}
+        dup_active = make_lot(
+            lot_number="89635242-ЗЦП1 ",
+            announcement_number="18104450-1 ",
+            lot_id=991002,
+            announcement_id=41860122,
+        )
+        dup_active["status"] = {"id": 9, "is_active": True}
+
+        with patch.object(zp, "public_json", return_value={"results": [dup_inactive, dup_active], "next": None}):
+            resolved = zp.resolve_lot("89635242-ЗЦП1")
+        self.assertEqual(resolved["id"], 991002)
+
+    def test_resolve_lot_still_errors_on_genuinely_distinct_active_announcements(self):
+        ann1 = make_lot(lot_number="89635242-ЗЦП1", announcement_number="18104450-1", lot_id=1, announcement_id=101)
+        ann2 = make_lot(lot_number="89635242-ЗЦП1", announcement_number="18104450-2", lot_id=2, announcement_id=102)
+        with patch.object(zp, "public_json", return_value={"results": [ann1, ann2], "next": None}):
+            with self.assertRaises(zp.CliUsageError) as ctx:
+                zp.resolve_lot("89635242-ЗЦП1")
+        self.assertIn("Multiple announcements match 89635242-ЗЦП1: 18104450-1, 18104450-2", str(ctx.exception))
+
+    def test_lot_summary_and_brief_expose_enstru_fields(self):
+        lot = make_lot(lot_number="89635242-ЗЦП1", announcement_number="18104450-1")
+        lot["enstru_key"] = "271142.300.000111"
+        lot["enstrus"] = [
+            {
+                "id": 123,
+                "code": "271142.300.000111",
+                "name_ru": "Трансформатор силовой",
+            }
+        ]
+        summary = zp.lot_summary(lot)
+        self.assertEqual(summary["enstru"], "271142.300.000111")
+        self.assertEqual(summary["enstru_key"], "271142.300.000111")
+        self.assertEqual(summary["enstru_name"], "Трансформатор силовой")
+
+        out = io.StringIO()
+        with patch.object(goszakup_cli, "resolve_lot", return_value=lot), \
+             patch.object(goszakup_cli, "tender_documents", return_value=({"spec": [], "contract": []}, False)), \
+             redirect_stdout(out):
+            goszakup_cli.brief_lot("89635242-ЗЦП1", None)
+        brief_json = json.loads(out.getvalue())
+        self.assertEqual(brief_json["enstru"], "271142.300.000111")
+        self.assertEqual(brief_json["enstru_key"], "271142.300.000111")
+        self.assertEqual(brief_json["enstru_name"], "Трансформатор силовой")
+
+        lot_no_enstru = make_lot()
+        summary_empty = zp.lot_summary(lot_no_enstru)
+        self.assertIsNone(summary_empty["enstru"])
+        self.assertIsNone(summary_empty["enstru_key"])
+        self.assertNotIn("enstru_name", summary_empty)
+
+    def test_open_lots_query_params_for_upcoming_all_systems_and_min_price(self):
+        now = datetime(2026, 12, 23, 14, 0, 0, tzinfo=zp.ALMATY)
+        captured_paths = []
+
+        def fake_public_json(path):
+            captured_paths.append(path)
+            return {"results": [], "next": None}
+
+        with patch.object(zp, "public_json", side_effect=fake_public_json):
+            zp.open_lots("сайт", now)
+            zp.open_lots("2711", now, include_upcoming=True, all_systems=True, min_price=10000000)
+
+        self.assertIn("status_id__in=7__9", captured_paths[0])
+        self.assertIn("system_id__in=1", captured_paths[0])
+        self.assertIn("offer_start_date__lte=", captured_paths[0])
+        self.assertIn("offer_end_date__gt=", captured_paths[0])
+        self.assertNotIn("total_price__gte", captured_paths[0])
+
+        self.assertIn("q=2711", captured_paths[1])
+        self.assertIn("status_id__in=6__7__9", captured_paths[1])
+        self.assertIn("system_id__in=1__2__3__6__7", captured_paths[1])
+        self.assertIn("offer_end_date__gte=", captured_paths[1])
+        self.assertNotIn("offer_start_date__lte=", captured_paths[1])
+        self.assertIn("total_price__gte=10000000", captured_paths[1])
+
+    def test_find_lots_enstru_prefix_min_price_upcoming_and_expired_filtering(self):
+        # 1) Status 6 upcoming (future start, future end) matching prefix 2711 and min_price
+        upcoming_ok = make_lot(lot_number="1001-ОК1", announcement_number="2001-1", lot_id=1001, status_id=6)
+        upcoming_ok["announcement_name_ru"] = "Работы по текущему ремонту"
+        upcoming_ok["enstru_key"] = "271142.300.000111"
+        upcoming_ok["total_price"] = 25000000.0
+        upcoming_ok["offer_start_date"] = "2099-01-01T09:00:00+05:00"
+        upcoming_ok["offer_end_date"] = "2099-02-01T18:00:00+05:00"
+
+        # 2) Status 6 pre-discussion (offer_end_date is None) matching prefix 4222
+        upcoming_null_end = make_lot(lot_number="1002-ОК1", announcement_number="2002-1", lot_id=1002, status_id=6)
+        upcoming_null_end["announcement_name_ru"] = "Строительно-монтажные работы"
+        upcoming_null_end["enstru_key"] = "422210.000.000001"
+        upcoming_null_end["total_price"] = 50000000.0
+        upcoming_null_end["offer_start_date"] = None
+        upcoming_null_end["offer_end_date"] = None
+
+        # 3) Expired status 6 (must be rejected!)
+        expired_s6 = make_lot(lot_number="1003-ОК1", announcement_number="2003-1", lot_id=1003, status_id=6)
+        expired_s6["enstru_key"] = "271142.300.000111"
+        expired_s6["total_price"] = 30000000.0
+        expired_s6["offer_start_date"] = "2020-01-01T09:00:00+05:00"
+        expired_s6["offer_end_date"] = "2020-02-01T18:00:00+05:00"
+
+        # 4) Expired status 9 (must be rejected!)
+        expired_s9 = make_lot(lot_number="1004-ОК1", announcement_number="2004-1", lot_id=1004, status_id=9)
+        expired_s9["enstru_key"] = "271142.300.000111"
+        expired_s9["total_price"] = 30000000.0
+        expired_s9["offer_start_date"] = "2020-01-01T09:00:00+05:00"
+        expired_s9["offer_end_date"] = "2020-02-01T18:00:00+05:00"
+
+        # 5) Below min_price (must be rejected!)
+        too_cheap = make_lot(lot_number="1005-ОК1", announcement_number="2005-1", lot_id=1005, status_id=9)
+        too_cheap["enstru_key"] = "271142.300.000111"
+        too_cheap["total_price"] = 5000000.0
+
+        # 6) Wrong ENSTRU prefix (false positive from q=2711; must be rejected!)
+        wrong_prefix = make_lot(lot_number="1006-ОК1", announcement_number="2006-1", lot_id=1006, status_id=9)
+        wrong_prefix["enstru_key"] = "620230.000.000003"
+        wrong_prefix["total_price"] = 30000000.0
+
+        seen_queries = []
+
+        def fake_open_lots(keyword, now, *, include_upcoming=False, all_systems=False, min_price=None):
+            seen_queries.append((keyword, include_upcoming, all_systems, min_price))
+            return [upcoming_ok, upcoming_null_end, expired_s6, expired_s9, too_cheap, wrong_prefix]
+
+        out = io.StringIO()
+        with patch.object(zp, "open_lots", side_effect=fake_open_lots), redirect_stdout(out):
+            zp.find_lots(
+                [],
+                limit=10,
+                workspace=None,
+                new_only=False,
+                max_budget=None,
+                enstru_prefixes=["2711", "4222"],
+                min_price=10000000,
+                include_upcoming=True,
+                all_systems=True,
+            )
+
+        results = json.loads(out.getvalue())
+        self.assertEqual([r["lot"] for r in results], ["1001-ОК1", "1002-ОК1"])
+        self.assertEqual([r["enstru"] for r in results], ["271142.300.000111", "422210.000.000001"])
+        self.assertIsNone(results[1]["deadline_almaty"])
+        self.assertEqual(
+            sorted(seen_queries),
+            [("2711", True, True, 10000000), ("4222", True, True, 10000000)],
+        )
+
+    def test_cli_find_wires_disguised_title_sweep_flags(self):
+        with patch.object(goszakup_cli, "find_lots") as mock_find:
+            rc = goszakup_cli.main([
+                "find",
+                "--no-prune",
+                "--enstru-prefix", "2711",
+                "--enstru-prefix", "4222",
+                "--min-price", "10000000",
+                "--include-upcoming",
+                "--all-systems",
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        mock_find.assert_called_once_with(
+            [],
+            5,
+            None,
+            False,
+            None,
+            False,
+            False,
+            False,
+            enstru_prefixes=["2711", "4222"],
+            min_price=10000000,
+            include_upcoming=True,
+            all_systems=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

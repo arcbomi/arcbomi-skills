@@ -217,6 +217,7 @@ async (page) => {
                             acceptanceBeginDateTime: advert.acceptanceBeginDateTime,
                             acceptanceEndDateTime: advert.acceptanceEndDateTime,
                             tenderType: advert.tenderType,
+                            tenderPriority: detail.tenderPriority ?? advert.tenderPriority,
                             customer: detail.customer || advert.customer,
                             customerNameRu: detail.customerNameRu || advert.customerNameRu,
                         });
